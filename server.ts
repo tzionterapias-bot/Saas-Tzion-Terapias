@@ -1301,6 +1301,23 @@ async function startServer() {
       const { ip } = req.body || {};
       const clientIp = ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'Desconhecido';
 
+      const { data: existingContract, error: fetchErr } = await supabase
+        .from('patient_contracts')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (fetchErr) {
+        console.error("[PUBLIC CONTRACT SIGN] DB Fetch Error:", fetchErr);
+        return res.status(500).json({ error: "Erro ao consultar contrato." });
+      }
+      if (!existingContract) {
+        return res.status(404).json({ error: "Contrato não encontrado." });
+      }
+      if (existingContract.status === 'signed') {
+        return res.json({ success: true, contract: existingContract, alreadySigned: true });
+      }
+
       const now = new Date().toISOString();
       const { data, error } = await supabase
         .from('patient_contracts')
@@ -1310,6 +1327,7 @@ async function startServer() {
           signature_ip: String(clientIp)
         })
         .eq('id', id)
+        .neq('status', 'signed')
         .select()
         .maybeSingle();
 
@@ -2340,7 +2358,7 @@ async function activatePendingPackagesForPatient(patientId: string) {
         let therapistData: any = null;
         if (patient.therapist_id) {
           const { data: th } = await supabase
-            .from('users')
+            .from('therapists')
             .select('name, professional_registration')
             .eq('id', patient.therapist_id)
             .maybeSingle();

@@ -204,6 +204,7 @@ export default function PublicContractPage() {
   };
 
   const handleSign = async () => {
+    if (contract?.status === 'signed') return;
     setSigning(true);
     try {
       let ip = 'Desconhecido';
@@ -216,7 +217,7 @@ export default function PublicContractPage() {
       const now = new Date().toISOString();
       let updated = false;
 
-      // 1. Tentar atualizar diretamente no Supabase
+      // 1. Tentar atualizar diretamente no Supabase (somente se ainda não assinado)
       try {
         const { error } = await supabase
           .from('patient_contracts')
@@ -225,7 +226,8 @@ export default function PublicContractPage() {
             signed_at: now,
             signature_ip: ip
           })
-          .eq('id', id);
+          .eq('id', id)
+          .neq('status', 'signed');
 
         if (!error) {
           updated = true;

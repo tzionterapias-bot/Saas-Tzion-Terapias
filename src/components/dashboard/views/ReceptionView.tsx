@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+﻿﻿import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Users, Calendar, Clock, Target, Loader2, Phone, MessageSquare, Plus, ArrowRight, CheckCircle2, User, X,
@@ -115,52 +115,52 @@ export default function ReceptionView() {
   useEffect(() => {
     const calculateSlots = async () => {
       if (rescheduleData.date && reschedulingAppt) {
-         const allSlots = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00'];
-         const targetType = (rescheduleData as any).type || reschedulingAppt.type || 'Presencial';
+        const allSlots = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00'];
+        const targetType = (rescheduleData as any).type || reschedulingAppt.type || 'Presencial';
 
-         let query = supabase.from('appointments')
-           .select('id, start_time, end_time, therapist_id, room_id, type, status')
-           .gte('start_time', `${rescheduleData.date}T00:00:00`)
-           .lte('start_time', `${rescheduleData.date}T23:59:59`)
-           .neq('status', 'cancelled');
+        let query = supabase.from('appointments')
+          .select('id, start_time, end_time, therapist_id, room_id, type, status')
+          .gte('start_time', `${rescheduleData.date}T00:00:00`)
+          .lte('start_time', `${rescheduleData.date}T23:59:59`)
+          .neq('status', 'cancelled');
 
-         if (reschedulingAppt.is_room_rental) {
-           if (reschedulingAppt.room_id) {
-             query = query.eq('room_id', reschedulingAppt.room_id).neq('type', 'Online');
-           }
-         } else if (reschedulingAppt.therapist_id) {
-           if (reschedulingAppt.room_id && targetType !== 'Online') {
-             query = query.or(`therapist_id.eq.${reschedulingAppt.therapist_id},and(room_id.eq.${reschedulingAppt.room_id},type.neq.Online)`);
-           } else {
-             query = query.eq('therapist_id', reschedulingAppt.therapist_id);
-           }
-         }
+        if (reschedulingAppt.is_room_rental) {
+          if (reschedulingAppt.room_id) {
+            query = query.eq('room_id', reschedulingAppt.room_id).neq('type', 'Online');
+          }
+        } else if (reschedulingAppt.therapist_id) {
+          if (reschedulingAppt.room_id && targetType !== 'Online') {
+            query = query.or(`therapist_id.eq.${reschedulingAppt.therapist_id},and(room_id.eq.${reschedulingAppt.room_id},type.neq.Online)`);
+          } else {
+            query = query.eq('therapist_id', reschedulingAppt.therapist_id);
+          }
+        }
 
-         const { data: existingAppts } = await query;
-         const conflicts = (existingAppts || []).filter(a => a.id !== reschedulingAppt.id);
+        const { data: existingAppts } = await query;
+        const conflicts = (existingAppts || []).filter(a => a.id !== reschedulingAppt.id);
 
-         const nowLocal = new Date();
-         const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+        const nowLocal = new Date();
+        const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
 
-         const freeSlots = allSlots.filter(slot => {
-             const slotStart = new Date(`${rescheduleData.date}T${slot}:00`);
-             const slotEnd = new Date(slotStart.getTime() + 60 * 60 * 1000);
+        const freeSlots = allSlots.filter(slot => {
+          const slotStart = new Date(`${rescheduleData.date}T${slot}:00`);
+          const slotEnd = new Date(slotStart.getTime() + 60 * 60 * 1000);
 
-             const isToday = rescheduleData.date === todayLocal;
-             if (isToday && slotStart < nowLocal) {
-                 return false;
-             }
+          const isToday = rescheduleData.date === todayLocal;
+          if (isToday && slotStart < nowLocal) {
+            return false;
+          }
 
-             const hasOverlap = conflicts.some(a => {
-                 const aStart = new Date(a.start_time);
-                 const aEnd = a.end_time ? new Date(a.end_time) : new Date(aStart.getTime() + 60 * 60 * 1000);
-                 return aStart < slotEnd && aEnd > slotStart;
-             });
+          const hasOverlap = conflicts.some(a => {
+            const aStart = new Date(a.start_time);
+            const aEnd = a.end_time ? new Date(a.end_time) : new Date(aStart.getTime() + 60 * 60 * 1000);
+            return aStart < slotEnd && aEnd > slotStart;
+          });
 
-             return !hasOverlap;
-         });
+          return !hasOverlap;
+        });
 
-         setRescheduleSlots(freeSlots);
+        setRescheduleSlots(freeSlots);
       }
     };
     calculateSlots();
@@ -365,31 +365,31 @@ export default function ReceptionView() {
       // Dispara Webhook n8n
       if (!reschedulingAppt.is_room_rental) {
         try {
-           const { data: settings } = await supabase.from('settings').select('value').eq('key', 'integrations').maybeSingle();
-           const webhookUrl = settings?.value?.n8n_webhook_url;
-           if (webhookUrl) {
-              await fetch('/api/n8n-proxy', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                     webhookUrl,
-                     payload: {
-                        event: 'appointment_rescheduled',
-                        appointment_id: reschedulingAppt.id,
-                        google_event_id: reschedulingAppt.google_event_id || null,
-                        meet_link: reschedulingAppt.meet_link || null,
-                        patient_name: patientName,
-                        therapist_name: therapistName,
-                        new_date_iso: rescheduleData.date,
-                        new_date_br: dataFormatada,
-                        new_time: rescheduleData.time,
-                        type: finalType
-                     }
-                  })
-               });
-           }
+          const { data: settings } = await supabase.from('settings').select('value').eq('key', 'integrations').maybeSingle();
+          const webhookUrl = settings?.value?.n8n_webhook_url;
+          if (webhookUrl) {
+            await fetch('/api/n8n-proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                webhookUrl,
+                payload: {
+                  event: 'appointment_rescheduled',
+                  appointment_id: reschedulingAppt.id,
+                  google_event_id: reschedulingAppt.google_event_id || null,
+                  meet_link: reschedulingAppt.meet_link || null,
+                  patient_name: patientName,
+                  therapist_name: therapistName,
+                  new_date_iso: rescheduleData.date,
+                  new_date_br: dataFormatada,
+                  new_time: rescheduleData.time,
+                  type: finalType
+                }
+              })
+            });
+          }
         } catch (e) {
-           console.warn('Erro ao notificar reagendamento ao n8n:', e);
+          console.warn('Erro ao notificar reagendamento ao n8n:', e);
         }
       }
 
@@ -401,9 +401,9 @@ export default function ReceptionView() {
       const sessionTypeName = formatSessionBadgeLabel(catStr, numVal, reschedulingAppt.is_room_rental);
 
       if (reschedulingAppt.is_room_rental && reschedulingAppt.renter_phone) {
-         const firstName = (reschedulingAppt.renter_name || 'Cliente').split(' ')[0];
-         const msg = `Olá, *${firstName}*! 🔄\n\nSua locação de sala na *Clínica Tzion Terapias* foi reagendada!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Local:* ${locationText}\n\nQualquer dúvida, estamos à disposição! 💙`;
-         await sendWhatsAppMessage(null, reschedulingAppt.renter_phone, msg, 'room_rental_rescheduled');
+        const firstName = (reschedulingAppt.renter_name || 'Cliente').split(' ')[0];
+        const msg = `Olá, *${firstName}*! 🔄\n\nSua locação de sala na *Clínica Tzion Terapias* foi reagendada!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Local:* ${locationText}\n\nQualquer dúvida, estamos à disposição! 💙`;
+        await sendWhatsAppMessage(null, reschedulingAppt.renter_phone, msg, 'room_rental_rescheduled');
       } else if (patientData && patientData.phone) {
         const firstName = patientData.name.split(' ')[0];
         let msg = `Olá, *${firstName}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n🏷️ *Atendimento:* ${sessionTypeName}\n📍 *Local:* ${locationText}\n\n`;

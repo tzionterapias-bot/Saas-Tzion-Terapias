@@ -18,6 +18,7 @@ interface Therapist {
   commission_rate_clinic: number;
   commission_rate_self: number;
   user_id: string | null;
+  professional_registration?: string | null;
 }
 
 const fmt = (v: number) =>
@@ -262,7 +263,7 @@ export default function QuickSellPage() {
 
       const therapistsRes = await supabase
         .from('therapists')
-        .select('id, name, phone, pix_key, commission_rate_clinic, commission_rate_self, user_id, active')
+        .select('id, name, phone, pix_key, commission_rate_clinic, commission_rate_self, user_id, active, professional_registration')
         .eq('active', true)
         .order('name');
       
@@ -415,6 +416,8 @@ export default function QuickSellPage() {
       const { data: setts } = await supabase.from('settings').select('value').eq('key', 'contract_template').maybeSingle();
       const rawTpl = setts?.value || DEFAULT_CONTRACT_TEMPLATE;
 
+      const generatedLinks: string[] = [];
+
       for (let i = 0; i < effectiveItems.length; i++) {
         const item = effectiveItems[i];
         const pkg = pkgList[i] || {};
@@ -432,13 +435,15 @@ export default function QuickSellPage() {
           ? baseName
           : `${baseName} (${item.sessionsNum} sessões • ${recurrenceLabel})`;
 
+        const itemPrice = item.priceNum || item.price || (effectiveItems.length === 1 ? totalPrice : 0);
+
         const filledTpl = fillContractTemplate(rawTpl, {
           patient,
           therapist,
           package: {
             ...pkg,
             total_sessions: item.sessionsNum || 1,
-            price: item.priceNum || item.price || totalPrice || 0,
+            price: itemPrice,
             service_name: itemNameWithRecurrence
           }
         });
@@ -449,16 +454,24 @@ export default function QuickSellPage() {
           status: 'pending',
         }).select().single();
 
-        if (contract && patient.phone) {
-          const firstName = patient.name.split(' ')[0];
+        if (cErr) throw cErr;
+
+        if (contract) {
           const baseUrl = await getSystemBaseUrl();
-          const link = `${baseUrl}/contrato/${contract.id}`;
-          const msg = `Olá, *${firstName}*! ✨\n\nO seu termo de compromisso de serviço terapêutico foi gerado pela Clínica Tzion Terapias.\n\nPor favor, leia e assine digitalmente no link seguro abaixo:\n\n🔗 ${link}\n\nQualquer dúvida, estamos à disposição! 💙`;
-          await sendWhatsAppMessage(patient.id, patient.phone, msg, 'contract_sent');
+          generatedLinks.push(`${baseUrl}/contrato/${contract.id}`);
         }
       }
 
-      showToast('📄 Termo de Serviço enviado com sucesso via WhatsApp!');
+      if (generatedLinks.length > 0 && patient.phone) {
+        const firstName = patient.name.split(' ')[0];
+        const linksText = generatedLinks.length === 1
+          ? `🔗 ${generatedLinks[0]}`
+          : generatedLinks.map((lnk, idx) => `${idx + 1}. 🔗 ${lnk}`).join('\n');
+        const msg = `Olá, *${firstName}*! ✨\n\nO seu termo de compromisso de serviço terapêutico foi gerado pela Clínica Tzion Terapias.\n\nPor favor, leia e assine digitalmente no link seguro abaixo:\n\n${linksText}\n\nQualquer dúvida, estamos à disposição! 💙`;
+        await sendWhatsAppMessage(patient.id, patient.phone, msg, 'contract_sent');
+      }
+
+      showToast(patient.phone ? '📄 Termo de Serviço enviado com sucesso via WhatsApp!' : '📄 Termo de Serviço gerado (paciente sem telefone).');
     } catch (err) {
       console.error('Erro ao enviar contrato no popup:', err);
       showToast('Erro ao emitir/enviar contrato.', 'error');

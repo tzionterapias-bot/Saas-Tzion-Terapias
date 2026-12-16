@@ -1048,22 +1048,48 @@ export default function PatientList() {
   const handleGenerateContract = async () => {
     if (!selectedPatient) return;
     try {
+      const parsedPrice = parseContractPrice(contractData.price);
+      if (!parsedPrice || parsedPrice <= 0) {
+        if (!window.confirm('O valor do contrato está zerado (R$ 0,00). Deseja gerar o contrato mesmo assim?')) {
+          return;
+        }
+      }
+
       setGeneratingContract(true);
       const { data: setts } = await supabase.from('settings').select('value').eq('key', 'contract_template').maybeSingle();
       const rawTemplate = setts?.value || DEFAULT_CONTRACT_TEMPLATE;
+
+      const typedName = contractData.therapist_name?.trim();
+      let matchedTherapist: any = null;
+      if (typedName) {
+        const { data: thByName } = await supabase
+          .from('therapists')
+          .select('name, professional_registration')
+          .ilike('name', `%${typedName}%`)
+          .limit(1)
+          .maybeSingle();
+        if (thByName) matchedTherapist = thByName;
+      } else if (selectedPatient.therapist_id) {
+        const { data: thById } = await supabase
+          .from('therapists')
+          .select('name, professional_registration')
+          .eq('id', selectedPatient.therapist_id)
+          .maybeSingle();
+        if (thById) matchedTherapist = thById;
+      }
 
       const filledContent = fillContractTemplate(rawTemplate, {
         patient: selectedPatient,
         package: {
           total_sessions: Number(contractData.total_sessions) || 8,
           extension_sessions: Number(contractData.extension_sessions) || 0,
-          price: parseContractPrice(contractData.price),
+          price: parsedPrice,
           service_name: contractData.service_name || 'Terapias Integrativas',
           title: contractData.service_name || 'Terapias Integrativas',
         },
         therapist: {
-          name: contractData.therapist_name || 'Marcos Dany Teixeira Magalhães',
-          professional_registration: 'CRTH-BR 6793'
+          name: matchedTherapist?.name || typedName || 'Marcos Dany Teixeira Magalhães',
+          professional_registration: matchedTherapist?.professional_registration || (!typedName || typedName.toLowerCase().includes('marcos dany') ? 'CRTH-BR 6793' : 'CRTH-BR')
         }
       });
 

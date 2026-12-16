@@ -1145,8 +1145,20 @@ export default function FinancialPage() {
               if (patient) {
                 const { data: setts } = await supabase.from('settings').select('value').eq('key', 'contract_template').maybeSingle();
                 let rawTpl = setts?.value || DEFAULT_CONTRACT_TEMPLATE;
+                const targetTherapistId = confirmingPayment.therapist_id || patient.therapist_id || (pkg as any).therapist_id;
+                let therapistData: any = undefined;
+                if (targetTherapistId) {
+                  const { data: th } = await supabase
+                    .from('therapists')
+                    .select('name, professional_registration')
+                    .eq('id', targetTherapistId)
+                    .maybeSingle();
+                  if (th) therapistData = th;
+                }
+
                 const filledTpl = fillContractTemplate(rawTpl, {
                   patient,
+                  therapist: therapistData,
                   package: {
                     ...pkg,
                     total_sessions: pkg.total_sessions || 8,
@@ -1155,11 +1167,14 @@ export default function FinancialPage() {
                   }
                 });
 
-                const { data: contract } = await supabase.from('patient_contracts').insert({
+                const { data: contract, error: contractErr } = await supabase.from('patient_contracts').insert({
                   patient_id: patient.id, content: filledTpl, status: 'pending',
                 }).select().single();
 
-                if (contract && patient.phone) {
+                if (contractErr) {
+                  console.error('Erro ao inserir contrato na confirmação:', contractErr);
+                  showToast('Pagamento confirmado, mas houve erro ao gerar o contrato.', 'error');
+                } else if (contract && patient.phone) {
                   const firstName = patient.name.split(' ')[0];
                   const baseUrl = await getSystemBaseUrl();
                   const link = `${baseUrl}/contrato/${contract.id}`;

@@ -429,13 +429,32 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
 
   const handleGenerateContract = async (pkg: any) => {
     try {
+      const rawPriceCheck = Number(pkg?.price ?? pkg?.total_price ?? pkg?.value ?? pkg?.amount ?? pkg?.services?.price ?? 0);
+      if (!rawPriceCheck || rawPriceCheck <= 0) {
+        if (!window.confirm('O valor deste pacote está zerado (R$ 0,00). Deseja gerar o contrato mesmo assim?')) {
+          return;
+        }
+      }
+
       setGeneratingContractId(pkg.id);
       
       const { data: setts } = await supabase.from('settings').select('value').eq('key', 'contract_template').maybeSingle();
       let rawTemplate = setts?.value || DEFAULT_CONTRACT_TEMPLATE;
+
+      const targetTherapistId = pkg?.therapist_id || patient?.therapist_id;
+      let therapistData: any = undefined;
+      if (targetTherapistId) {
+        const { data: th } = await supabase
+          .from('therapists')
+          .select('name, professional_registration')
+          .eq('id', targetTherapistId)
+          .maybeSingle();
+        if (th) therapistData = th;
+      }
       
       const filledContent = fillContractTemplate(rawTemplate, {
         patient,
+        therapist: therapistData,
         package: pkg
       });
 
