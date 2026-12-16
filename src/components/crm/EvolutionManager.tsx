@@ -80,7 +80,10 @@ export default function EvolutionManager() {
         .map((item: any) => item.instance || item)
         .filter((inst: any) => {
           const name = inst.instanceName || inst.name;
-          return allowedNames.includes(name) || name?.toLowerCase().startsWith('tzion_');
+          const lowerName = (name || '').toLowerCase();
+          // Garante que instâncias de terceiros (ex: lumina) nunca apareçam no painel da clínica
+          if (lowerName.includes('lumina')) return false;
+          return allowedNames.includes(name) || lowerName.startsWith('tzion');
         })
         .map((inst: any) => {
           const name = inst.instanceName || inst.name;

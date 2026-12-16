@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { supabase } from '@/src/lib/supabase';
 import { Heart, FileText, CheckCircle2, Loader2, AlertCircle, MapPin, Save, HelpCircle } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
+import { DEFAULT_ANAMNESIS_FIELDS } from '@/src/utils/anamnesisDefaults';
 
 export default function PublicAnamnesisPage() {
   const { token } = useParams<{ token: string }>();
@@ -77,21 +78,23 @@ export default function PublicAnamnesisPage() {
       let fam = familyHistory;
       let life = lifestyle;
 
-      if (template && template.fields) {
-        template.fields.forEach((f: any) => {
-          const val = responses[f.id];
-          if (val === undefined || val === null) return;
-          
-          const labelLower = f.label.toLowerCase();
-          if (labelLower.includes('queixa') || labelLower.includes('motivo') || labelLower.includes('busca')) {
-            comp = String(val);
-          } else if (labelLower.includes('familiar') || labelLower.includes('família') || labelLower.includes('genograma')) {
-            fam = String(val);
-          } else if (labelLower.includes('estilo') || labelLower.includes('hábito') || labelLower.includes('rotina') || labelLower.includes('lifestyle')) {
-            life = String(val);
-          }
-        });
-      }
+      const fieldsForMapping = (template && template.fields && template.fields.length > 0)
+        ? template.fields
+        : DEFAULT_ANAMNESIS_FIELDS;
+
+      fieldsForMapping.forEach((f: any) => {
+        const val = responses[f.id];
+        if (val === undefined || val === null) return;
+        
+        const labelLower = f.label.toLowerCase();
+        if (labelLower.includes('queixa') || labelLower.includes('motivo') || labelLower.includes('busca')) {
+          comp = String(val);
+        } else if (labelLower.includes('familiar') || labelLower.includes('família') || labelLower.includes('genograma')) {
+          fam = String(val);
+        } else if (labelLower.includes('estilo') || labelLower.includes('hábito') || labelLower.includes('rotina') || labelLower.includes('lifestyle')) {
+          life = String(val);
+        }
+      });
 
       const res = await fetch(`/api/public/anamnese/${token}`, {
         method: 'POST',
@@ -288,10 +291,13 @@ export default function PublicAnamnesisPage() {
             <Heart className="w-8 h-8 text-white fill-white/20" />
           </div>
           <div className="space-y-1">
+            <span className="inline-block px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-[10px] font-black uppercase tracking-widest mb-1">
+              1ª Parte • Triagem Inicial do Paciente
+            </span>
             <h2 className="text-[10px] font-bold text-slate-400 uppercase tracking-[0.2em]">TZION TERAPIAS</h2>
-            <h1 className="text-3xl font-black text-slate-900 tracking-tight">Ficha de Anamnese</h1>
+            <h1 className="text-3xl font-black text-slate-900 tracking-tight">Ficha de Anamnese Inicial</h1>
             <p className="text-slate-500 text-sm max-w-md mx-auto">
-              Olá, <strong className="text-indigo-600">{patientName}</strong>. Por favor, preencha as informações abaixo para nos ajudar a planejar o seu tratamento.
+              Olá, <strong className="text-indigo-600">{patientName}</strong>. Por favor, preencha as informações abaixo antes da sua consulta. A segunda etapa será conduzida pessoalmente pelo seu terapeuta.
             </p>
           </div>
         </div>
@@ -300,9 +306,11 @@ export default function PublicAnamnesisPage() {
         <form onSubmit={handleSubmit} className="bg-white rounded-[2.5rem] border border-slate-200 shadow-xl p-8 sm:p-10 space-y-8">
           
           <div className="space-y-8">
-            {template && template.fields && template.fields.length > 0 ? (
-              // Dynamic Form Rendering
-              template.fields.map((field: any, index: number) => (
+            {(() => {
+              const fieldsToRender = (template && template.fields && template.fields.length > 0)
+                ? template.fields
+                : DEFAULT_ANAMNESIS_FIELDS;
+              return fieldsToRender.map((field: any, index: number) => (
                 <section key={field.id} className="space-y-3">
                   <label className="text-[11px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
                     <span className="w-5 h-5 rounded-lg bg-indigo-50 text-indigo-600 font-extrabold flex items-center justify-center text-[9px]">{index + 1}</span>
@@ -310,54 +318,8 @@ export default function PublicAnamnesisPage() {
                   </label>
                   {renderFieldInput(field)}
                 </section>
-              ))
-            ) : (
-              // Legacy Fallback Form Rendering
-              <>
-                <section className="space-y-3">
-                  <label className="text-[11px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-indigo-500" /> 1. Queixa Principal & Motivo da Busca *
-                  </label>
-                  <p className="text-xs text-slate-400 font-medium">O que te motivou a buscar terapia neste momento?</p>
-                  <textarea 
-                    required
-                    value={complaint}
-                    onChange={(e) => setComplaint(e.target.value)}
-                    rows={5}
-                    placeholder="Descreva aqui o motivo da sua consulta..."
-                    className="w-full p-6 bg-slate-50 border border-slate-100 focus:border-indigo-500 focus:bg-white rounded-[2rem] text-slate-700 font-medium outline-none focus:ring-4 focus:ring-indigo-500/10 transition-all"
-                  />
-                </section>
-
-                <section className="space-y-3">
-                  <label className="text-[11px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                    <Heart className="w-4 h-4 text-rose-500" /> 2. Histórico Familiar / Genograma
-                  </label>
-                  <p className="text-xs text-slate-400 font-medium">Existe algum histórico de doenças na família?</p>
-                  <textarea 
-                    value={familyHistory}
-                    onChange={(e) => setFamilyHistory(e.target.value)}
-                    rows={4}
-                    placeholder="Descreva brevemente seu histórico familiar..."
-                    className="w-full p-6 bg-slate-50 border border-slate-100 focus:border-indigo-500 focus:bg-white rounded-[2rem] text-slate-700 font-medium outline-none focus:ring-4 focus:ring-indigo-500/10 transition-all"
-                  />
-                </section>
-
-                <section className="space-y-3">
-                  <label className="text-[11px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                    <MapPin className="w-4 h-4 text-emerald-500" /> 3. Estilo de Vida & Hábitos
-                  </label>
-                  <p className="text-xs text-slate-400 font-medium">Como é sua rotina, sono, esportes ou vícios?</p>
-                  <textarea 
-                    value={lifestyle}
-                    onChange={(e) => setLifestyle(e.target.value)}
-                    rows={4}
-                    placeholder="Ex: Durmo mal, bebo muito café..."
-                    className="w-full p-6 bg-slate-50 border border-slate-100 focus:border-indigo-500 focus:bg-white rounded-[2rem] text-slate-700 font-medium outline-none focus:ring-4 focus:ring-indigo-500/10 transition-all"
-                  />
-                </section>
-              </>
-            )}
+              ));
+            })()}
           </div>
 
           {/* Submit Action */}

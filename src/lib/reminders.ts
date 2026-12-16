@@ -1,5 +1,6 @@
 import { supabase } from './supabase';
 import { sendWhatsAppMessage } from './whatsapp';
+import { formatReminderTemplate, buildAppointmentLocationText } from '../utils/templateReplacer';
 
 export async function processDailyReminders() {
   const today = new Date().toDateString();
@@ -39,7 +40,7 @@ export async function processDailyReminders() {
 
     const { data: appointments, error } = await supabase
       .from('appointments')
-      .select('*, patients(phone, name), therapists(name, phone)')
+      .select('*, patients(phone, name), therapists(name, phone), rooms(name)')
       .gte('start_time', startOfTomorrow)
       .lt('start_time', startOfDayAfter)
       .eq('status', 'scheduled');
@@ -49,11 +50,48 @@ export async function processDailyReminders() {
       return;
     }
 
-    const reminderTpl = config.sessionReminderMessage || 'Olá, {{nome}}! 🌟 Passando para lembrar do seu agendamento AMANHÃ às {{horario}} com {{terapeuta}}. Modalidade: {{modalidade}}. Confirma sua presença?';
+    const reminderTpl = config.sessionReminderMessage || 'Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento:\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n👤 *Terapeuta:* {{terapeuta}}\n📍 *Modalidade:* {{modalidade}}\n📍 *Local:* {{local}}\n\nConfirma sua presença?';
+
+    let clinicAddress = 'Av. Marginal Neblina, Neblina Shopping, 2º andar';
+    try {
+      const { data: clinicProfileSett } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'clinic_profile')
+        .maybeSingle();
+      if (clinicProfileSett?.value?.address && clinicProfileSett.value.address.trim() !== '') {
+        clinicAddress = clinicProfileSett.value.address.trim();
+      }
+    } catch (_) {}
 
     if (appointments && appointments.length > 0) {
       for (const app of appointments) {
         const time = new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+        const date = new Date(app.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+        const modality = app.type || 'Presencial';
+        const roomName = app.rooms?.name || '';
+        const local = buildAppointmentLocationText(modality, clinicAddress, roomName, app.meet_link);
+
+        // Lembrete para Locação de Sala (Terceiro)
+        if (app.is_room_rental && app.renter_phone) {
+          const renterName = app.renter_name || 'Cliente';
+          const { data: existingRentalLog } = await supabase
+            .from('communications_log')
+            .select('id')
+            .eq('trigger_event', 'room_rental_reminder')
+            .ilike('content', `%${renterName}%`)
+            .gte('created_at', startOfTodayUTC)
+            .limit(1);
+
+          if (!existingRentalLog || existingRentalLog.length === 0) {
+            const msgRental = `Olá, *${renterName.split(' ')[0]}*! 🔑\n\nLembrete da sua locação de sala na *Clínica Tzion Terapias*:\n\n📅 *Data:* ${date}\n⏰ *Horário:* ${time}\n📍 *Local:* ${local}\n\nTe esperamos! 💙`;
+            await sendWhatsAppMessage(null, app.renter_phone, msgRental, 'room_rental_reminder');
+          }
+          continue;
+        }
+
+        const patientName = app.patients?.name || 'Paciente';
+        const therapistName = app.therapists?.name || 'seu terapeuta';
 
         // Lembrete para o Paciente (com verificação de deduplicação no banco)
         if (app.patients?.phone && app.patient_id) {
@@ -66,11 +104,16 @@ export async function processDailyReminders() {
             .limit(1);
 
           if (!existingPatientLog || existingPatientLog.length === 0) {
-            const msgPatient = reminderTpl
-              .replace(/\{\{nome\}\}/g, app.patients.name || 'Paciente')
-              .replace(/\{\{horario\}\}/g, time)
-              .replace(/\{\{terapeuta\}\}/g, app.therapists?.name || 'seu terapeuta')
-              .replace(/\{\{modalidade\}\}/g, app.type || 'Presencial');
+            const msgPatient = formatReminderTemplate(reminderTpl, {
+              nome: patientName,
+              data: date,
+              horario: time,
+              modalidade: modality,
+              terapeuta: therapistName,
+              local: local,
+              sala: roomName,
+              link: app.meet_link
+            });
               
             await sendWhatsAppMessage(app.patient_id, app.patients.phone, msgPatient, 'appointment_reminder');
           } else {
@@ -89,7 +132,18 @@ export async function processDailyReminders() {
             .limit(1);
 
           if (!existingTherapistLog || existingTherapistLog.length === 0) {
-            const msgTherapist = `Olá, ${app.therapists.name}! 📅 Lembrete de Agenda: Você tem uma sessão AMANHÃ às ${time} com o paciente ${app.patients.name}. Modalidade: ${app.type || 'Presencial'}. Prepare-se!`;
+            const defaultTherapistTpl = 'Olá, {{terapeuta}}! 📅\n\nLembrete de Agenda na *Clínica Tzion Terapias*:\n👤 *Paciente:* {{nome}}\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n📍 *Local:* {{local}}\n\nBom atendimento! 💙';
+            const therapistTpl = config.sessionReminderMessageTherapist || defaultTherapistTpl;
+            const msgTherapist = formatReminderTemplate(therapistTpl, {
+              nome: patientName,
+              data: date,
+              horario: time,
+              modalidade: modality,
+              terapeuta: therapistName,
+              local: local,
+              sala: roomName,
+              link: app.meet_link
+            });
             await sendWhatsAppMessage(null, app.therapists.phone, msgTherapist, 'appointment_reminder_therapist');
           } else {
             console.log(`[LEMBRETE] Terapeuta ${app.therapists.name} já recebeu lembrete sobre o paciente ${app.patients.name} hoje. Pulando.`);
@@ -151,7 +205,8 @@ export async function processDailyBirthdays() {
               .limit(1);
 
             if (!existingBday || existingBday.length === 0) {
-              const msg = (config.birthdayMessage || 'Olá, {{nome}}! 🎂✨\nA equipe da Tzion Terapias deseja um feliz aniversário! Que este novo ano seja repleto de evolução, paz e conquistas. Parabéns!').replace(/\{\{nome\}\}/g, p.name || 'Paciente');
+              const msg = (config.birthdayMessage || 'Olá, {{nome}}! 🎂✨\nA equipe da Tzion Terapias deseja um feliz aniversário! Que este novo ano seja repleto de evolução, paz e conquistas. Parabéns!')
+                .replace(/\{\{\s*(nome|nome_paciente|paciente)\s*\}\}/gi, p.name || 'Paciente');
               await sendWhatsAppMessage(p.id, p.phone, msg, 'birthday_wishes');
             }
           }

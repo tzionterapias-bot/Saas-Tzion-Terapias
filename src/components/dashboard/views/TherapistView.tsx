@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { 
-  Users, Calendar, Clock, CheckCircle2, MessageSquare, Loader2, Activity, ClipboardList, X, Trash2, ArrowRight
+  Users, Calendar, Clock, CheckCircle2, MessageSquare, Loader2, Activity, ClipboardList, X, Trash2, ArrowRight, DoorOpen
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
 import { useAuth } from '@/src/contexts/AuthContext';
 import { playCheckinChime } from '@/src/lib/soundAlerts';
+import { formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
 
 export default function TherapistView() {
   const { user } = useAuth();
@@ -60,7 +61,7 @@ export default function TherapistView() {
         .lte('start_time', lastDay);
 
       let todayQuery = supabase.from('appointments')
-        .select('*, patients(name, phone)')
+        .select('*, patients(name, phone), rooms(id, name, color)')
         .gte('start_time', `${today}T00:00:00`)
         .lte('start_time', `${today}T23:59:59`)
         .order('start_time', { ascending: true })
@@ -302,7 +303,20 @@ export default function TherapistView() {
                   {new Date(session.start_time).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}
                 </div>
                 <div className="min-w-0">
-                  <p className="font-bold text-slate-900 text-base truncate">{session.patients?.name || 'Paciente'}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="font-bold text-slate-900 text-base truncate">{session.patients?.name || 'Paciente'}</p>
+                    {session.rooms?.name && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-white border"
+                        style={{ borderColor: (session.rooms.color || '#6366f1') + '66', color: session.rooms.color || '#4f46e5' }}
+                      >
+                        <DoorOpen className="w-3 h-3" /> {session.rooms.name}
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700">
+                      {formatSessionBadgeLabel(session.session_category, session.session_number)}
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-500 font-medium flex items-center gap-1.5 mt-1">
                     <Activity className="w-3.5 h-3.5 text-indigo-500" /> {session.type || 'Sessão'}
                     <span className={cn(

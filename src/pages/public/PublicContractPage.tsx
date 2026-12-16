@@ -24,16 +24,42 @@ export default function PublicContractPage() {
   useEffect(() => {
     const fetchContract = async () => {
       try {
-        const { data, error } = await supabase
-          .from('patient_contracts')
-          .select('*')
-          .eq('id', id)
-          .single();
+        let contractData = null;
 
-        if (error || !data) throw new Error('Contrato não encontrado ou expirado.');
-        setContract(data);
+        // 1. Tentar busca direta no Supabase
+        try {
+          const { data, error } = await supabase
+            .from('patient_contracts')
+            .select('*')
+            .eq('id', id)
+            .single();
+
+          if (!error && data) {
+            contractData = data;
+          }
+        } catch (sbErr) {
+          console.warn('[PublicContractPage] Supabase direct query error:', sbErr);
+        }
+
+        // 2. Se o Supabase falhou (ex: bloqueio de RLS anon), usar endpoint seguro do servidor
+        if (!contractData && id) {
+          try {
+            const res = await fetch(`/api/public/contracts/${id}`);
+            if (res.ok) {
+              const apiData = await res.json();
+              if (apiData && apiData.id) {
+                contractData = apiData;
+              }
+            }
+          } catch (apiErr) {
+            console.warn('[PublicContractPage] API fallback fetch error:', apiErr);
+          }
+        }
+
+        if (!contractData) throw new Error('Contrato não encontrado ou expirado.');
+        setContract(contractData);
       } catch (err: any) {
-        setError(err.message);
+        setError(err.message || 'Contrato não encontrado ou expirado.');
       } finally {
         setLoading(false);
       }
@@ -187,17 +213,45 @@ export default function PublicContractPage() {
         ip = data.ip;
       } catch (e) {}
 
-      const { error } = await supabase
-        .from('patient_contracts')
-        .update({
-          status: 'signed',
-          signed_at: new Date().toISOString(),
-          signature_ip: ip
-        })
-        .eq('id', id);
+      const now = new Date().toISOString();
+      let updated = false;
 
-      if (error) throw error;
-      setContract({ ...contract, status: 'signed', signed_at: new Date().toISOString(), signature_ip: ip });
+      // 1. Tentar atualizar diretamente no Supabase
+      try {
+        const { error } = await supabase
+          .from('patient_contracts')
+          .update({
+            status: 'signed',
+            signed_at: now,
+            signature_ip: ip
+          })
+          .eq('id', id);
+
+        if (!error) {
+          updated = true;
+        }
+      } catch (sbErr) {
+        console.warn('[PublicContractPage] Supabase direct sign error:', sbErr);
+      }
+
+      // 2. Se falhou (ex: bloqueio de RLS anon), chamar endpoint seguro da API
+      if (!updated && id) {
+        const res = await fetch(`/api/public/contracts/${id}/sign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ip })
+        });
+
+        if (res.ok) {
+          updated = true;
+        }
+      }
+
+      if (!updated) {
+        throw new Error('Falha ao registrar assinatura digital.');
+      }
+
+      setContract((prev: any) => ({ ...prev, status: 'signed', signed_at: now, signature_ip: ip }));
     } catch (err: any) {
       alert('Ocorreu um erro ao assinar o contrato. Tente novamente.');
     } finally {
@@ -234,8 +288,10 @@ export default function PublicContractPage() {
       return <p className="text-slate-500 italic">Nenhum texto de contrato encontrado.</p>;
     }
 
-    // 1. Remove qualquer menção antiga de RG
+    // 1. Remove qualquer menção antiga de RG e atualiza endereço da clínica se for texto legado
     let text = String(raw)
+      .replace(/com\s+atendimento\s+[àa]\s+Rua\s+Princesa\s+Isabel[^\n;.]*/gi, 'com atendimento na Av. Marginal Neblina, Neblina Shopping, 2º andar - Araguaína - TO')
+      .replace(/Rua\s+Princesa\s+Isabel[,\s]+Qd\s+V\s+Lt-01[,\s]+segundo\s+andar\s*-\s*Setor\s+Santa\s+Helena[,\s]+em\s+Aragua[íi]na\s+TO/gi, 'Av. Marginal Neblina, Neblina Shopping, 2º andar - Araguaína - TO')
       .replace(/com\s+Identidade\s+n[º°]?\s*[_.\w\s/-]*\s*expedido\s+por\s*[_.\w\s/-]*\s*na\s+data\s*[_.\w\s/-]*\s*e\s+CPF\s+sob\s+o\s+n[úu]mero/gi, 'inscrito(a) no CPF sob o número')
       .replace(/com\s+Identidade\s+n[º°]?\s*[_.\w\s/-]*\s*expedido\s+por\s*[_.\w\s/-]*\s*na\s+data\s*[_.\w\s/-]*/gi, '');
 

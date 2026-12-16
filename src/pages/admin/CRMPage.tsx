@@ -11,6 +11,7 @@ import WifiPresence from '@/src/components/crm/WifiPresence';
 import NpsDashboard from '@/src/components/crm/NpsDashboard';
 import SendLogsView from '@/src/components/crm/SendLogsView';
 import { supabase } from '@/src/lib/supabase';
+import { formatReminderTemplate } from '@/src/utils/templateReplacer';
 
 export default function CRMPage() {
   const [activeTab, setActiveTab] = useState<'kanban' | 'whatsapp' | 'automations' | 'wifi' | 'nps' | 'logs'>('kanban');
@@ -35,25 +36,25 @@ export default function CRMPage() {
       {
         trigger_type: 'appointment_created',
         title: 'Confirmação de Agendamento (Paciente)',
-        description: 'Olá, *{{nome}}*! ✨\n\nSeu agendamento na *Clínica Tzion Terapias* está confirmado!\n\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nUm abraço e te esperamos! 💙',
+        description: 'Olá, *{{nome}}*! ✨\n\nSeu agendamento na *Clínica Tzion Terapias* está confirmado!\n\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nAv. Marginal Neblina, Neblina Shopping, 2º andar\n\nUm abraço e te esperamos! 💙',
         status: true
       },
       {
         trigger_type: 'appointment_reminder',
         title: 'Lembrete de Agendamento (Paciente)',
-        description: 'Olá, *{{nome}}*! ✨\n\nPassando aqui para lembrar da sua sessão na *Clínica Tzion Terapias* marcada para hoje!\n\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nUm abraço e até mais tarde! 💙',
+        description: 'Olá, *{{nome}}*! ✨\n\nPassando aqui para lembrar da sua sessão na *Clínica Tzion Terapias*!\n\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local:*\n{{local}}\n\nUm abraço e até breve! 💙',
         status: true
       },
       {
         trigger_type: 'appointment_created_therapist',
         title: 'Alerta de Novo Agendamento (Terapeuta)',
-        description: 'Olá, *{{terapeuta}}*! ✨\n\nNova sessão agendada na *Clínica Tzion Terapias*!\n\n👤 *Paciente:* {{nome}}\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nBom atendimento! 💙',
+        description: 'Olá, *{{terapeuta}}*! ✨\n\nNova sessão agendada na *Clínica Tzion Terapias*!\n\n👤 *Paciente:* {{nome}}\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local:*\n{{local}}\n\nBom atendimento! 💙',
         status: true
       },
       {
         trigger_type: 'appointment_reminder_therapist',
         title: 'Lembrete de Consulta (Terapeuta)',
-        description: 'Olá, *{{terapeuta}}*! ✨\n\nLembrete profissional de atendimento agendado para hoje na *Clínica Tzion Terapias*:\n\n👤 *Paciente:* {{nome}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nTenha uma ótima sessão! 💙',
+        description: 'Olá, *{{terapeuta}}*! ✨\n\nLembrete profissional de atendimento agendado na *Clínica Tzion Terapias*:\n\n👤 *Paciente:* {{nome}}\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local:*\n{{local}}\n\nTenha uma ótima sessão! 💙',
         status: true
       },
       {
@@ -71,7 +72,7 @@ export default function CRMPage() {
       {
         trigger_type: 'appointment_rescheduled',
         title: 'Aviso de Reagendamento (Paciente)',
-        description: 'Olá, *{{nome}}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* {{data}}\n⏰ *Novo Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nUm abraço e te esperamos! 💙',
+        description: 'Olá, *{{nome}}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* {{data}}\n⏰ *Novo Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n\n📍 *Local Presencial:*\nAv. Marginal Neblina, Neblina Shopping, 2º andar\n\nUm abraço e te esperamos! 💙',
         status: true
       },
       {
@@ -89,7 +90,7 @@ export default function CRMPage() {
       {
         trigger_type: 'new_lead',
         title: 'Boas-vindas Automática (Novo Lead)',
-        description: 'Olá, *{{nome}}*! ✨ Seja bem-vindo(a) à *Clínica Tzion Terapias*.\n\nComo podemos te ajudar hoje? Ficaremos muito felizes em cuidar de você!\n\n📍 *Nosso Endereço:*\nRua Princesa Isabel, esquina com Rua Capibaribe, R. Santa Helena\n\nUm abraço! 💙',
+        description: 'Olá, *{{nome}}*! ✨ Seja bem-vindo(a) à *Clínica Tzion Terapias*.\n\nComo podemos te ajudar hoje? Ficaremos muito felizes em cuidar de você!\n\n📍 *Nosso Endereço:*\nAv. Marginal Neblina, Neblina Shopping, 2º andar\n\nUm abraço! 💙',
         status: true
       },
       {
@@ -563,13 +564,42 @@ export default function CRMPage() {
                   />
                 </div>
 
-                <div>
+                <div className="space-y-2">
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">Mensagem do Disparo (WhatsApp)</label>
-                    <span className="text-[10px] text-indigo-600 font-bold">Tags: &#123;&#123;nome&#127976;&#127974;&#125;</span>
                   </div>
+                  
+                  <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mr-1">Inserir:</span>
+                    {[
+                      { label: 'Nome', tag: '{{nome}}' },
+                      { label: 'Data', tag: '{{data}}' },
+                      { label: 'Horário', tag: '{{horario}}' },
+                      { label: 'Modalidade', tag: '{{modalidade}}' },
+                      { label: 'Terapeuta', tag: '{{terapeuta}}' },
+                      { label: 'Local', tag: '{{local}}' },
+                    ].map(item => (
+                      <button
+                        key={item.tag}
+                        type="button"
+                        onClick={() => {
+                          const currentMsg = editAuto.settings?.message || editAuto.description || '';
+                          const newMsg = `${currentMsg} ${item.tag}`;
+                          setEditAuto({
+                            ...editAuto,
+                            description: newMsg,
+                            settings: { ...editAuto.settings, message: newMsg }
+                          });
+                        }}
+                        className="px-2 py-0.5 bg-slate-100 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-lg text-[10px] font-mono font-bold text-indigo-600 transition-colors cursor-pointer"
+                      >
+                        +{item.tag}
+                      </button>
+                    ))}
+                  </div>
+
                   <textarea 
-                    rows={7}
+                    rows={6}
                     value={editAuto.settings?.message || editAuto.description || ''}
                     onChange={(e) => setEditAuto({ 
                       ...editAuto, 
@@ -579,9 +609,22 @@ export default function CRMPage() {
                     className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all font-medium text-slate-700 text-sm leading-relaxed resize-none"
                     placeholder="Digite o modelo de mensagem que será disparado via WhatsApp..."
                   />
-                  <div className="p-3 bg-indigo-50/60 rounded-xl border border-indigo-100 text-[11px] text-indigo-800 mt-2 space-y-1">
-                    <p className="font-bold flex items-center gap-1"><Sparkles className="w-3.5 h-3.5" /> Variáveis dinâmicas disponíveis:</p>
-                    <p className="text-slate-600"><code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold text-indigo-600">&#123;&#123;nome&#125;&#125;</code> Paciente/Cliente | <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold text-indigo-600">&#123;&#123;terapeuta&#125;&#125;</code> Terapeuta | <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold text-indigo-600">&#123;&#123;data&#125;&#125;</code> Data | <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold text-indigo-600">&#123;&#123;horario&#125;&#125;</code> Horário | <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold text-indigo-600">&#123;&#123;modalidade&#125;&#125;</code> Presencial/Online</p>
+
+                  {/* Pré-visualização do WhatsApp */}
+                  <div className="p-3 bg-slate-100 rounded-xl border border-slate-200 space-y-1.5">
+                    <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                      💬 Pré-visualização (Exemplo):
+                    </p>
+                    <div className="bg-[#e7fedb] border border-[#d2f3be] p-3 rounded-xl text-slate-800 text-xs whitespace-pre-wrap leading-relaxed font-sans">
+                      {formatReminderTemplate(editAuto.settings?.message || editAuto.description || '', {
+                        nome: 'Diogo Albuquerque',
+                        data: new Date(Date.now() + 24 * 60 * 60 * 1000).toLocaleDateString('pt-BR'),
+                        horario: '08:50',
+                        modalidade: 'Presencial',
+                        terapeuta: 'Marcos Magalhães',
+                        local: 'Av. Marginal Neblina, Neblina Shopping, 2º andar'
+                      })}
+                    </div>
                   </div>
                 </div>
 

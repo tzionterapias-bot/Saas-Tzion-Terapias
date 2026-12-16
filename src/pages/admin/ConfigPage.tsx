@@ -4,25 +4,8 @@ import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
 import { useNavigate } from 'react-router-dom';
 import { DEFAULT_CONTRACT_TEMPLATE, fillContractTemplate } from '@/src/lib/contract';
-
-// ============================================================
-// MODELO PADRÃO DE ANAMNESE — inserido automaticamente no primeiro uso
-// ============================================================
-const DEFAULT_ANAMNESIS_FIELDS = [
-  { id: 'f1',  label: 'Nome Completo',                       type: 'text',     required: true  },
-  { id: 'f2',  label: 'Data de Nascimento',                  type: 'date',     required: true  },
-  { id: 'f3',  label: 'Estado Civil',                        type: 'select',   required: false, options: ['Solteiro(a)', 'Casado(a)', 'Divórcio/Separação', 'Viúvo(a)', 'União Estável'] },
-  { id: 'f4',  label: 'Profissão / Ocupação',               type: 'text',     required: false },
-  { id: 'f5',  label: 'Queixa Principal (Motivo da Consulta)', type: 'textarea', required: true  },
-  { id: 'f6',  label: 'Há quanto tempo apresenta este sintoma?', type: 'text',   required: false },
-  { id: 'f7',  label: 'Já fez acompanhamento psicoterápico antes?', type: 'yesno', required: true },
-  { id: 'f8',  label: 'Faz uso de algum medicamento atualmente?',   type: 'yesno', required: true },
-  { id: 'f9',  label: 'Se sim, qual medicamento e dosagem?',   type: 'textarea', required: false },
-  { id: 'f10', label: 'Histórico de doenças mentais na família', type: 'yesno',   required: false },
-  { id: 'f11', label: 'Como você classifica sua qualidade de sono?', type: 'scale', required: false },
-  { id: 'f12', label: 'Nível de estresse atual (0 = baixo, 10 = muito alto)', type: 'scale', required: false },
-  { id: 'f13', label: 'O que espera alcançar com a terapia?',    type: 'textarea', required: true  },
-];
+import { formatReminderTemplate } from '@/src/utils/templateReplacer';
+import { DEFAULT_ANAMNESIS_FIELDS } from '@/src/utils/anamnesisDefaults';
 
 const ROOM_COLORS = [
   { label: 'Índigo', value: '#6366f1' },
@@ -177,12 +160,15 @@ export default function ConfigPage() {
     setServices(s || []);
     const { data: ct } = await supabase.from('clinical_templates').select('*').order('created_at');
     setClinicalTemplates(ct || []);
-    // Auto-seed: se não há nenhum modelo de anamnese, insere o padrão do sistema
-    const hasAnamnesis = (ct || []).some((t: any) => t.category === 'anamnesis');
-    if (!hasAnamnesis) {
+    // Auto-seed: garante que sempre exista o modelo da 1ª Parte (Anamnese Inicial do Paciente)
+    const hasPatientAnamnesis = (ct || []).some(
+      (t: any) => t.category === 'anamnesis' && !String(t.title || '').toLowerCase().includes('avaliação clínica')
+    );
+    if (!hasPatientAnamnesis) {
       await supabase.from('clinical_templates').insert({
         title: 'Anamnese Inicial Padrão',
         category: 'anamnesis',
+        active: true,
         fields: DEFAULT_ANAMNESIS_FIELDS,
       });
       const { data: ct2 } = await supabase.from('clinical_templates').select('*').order('created_at');
@@ -1062,6 +1048,9 @@ export default function ConfigPage() {
                     {/* =============== MODELOS DE ANAMNESE =============== */}
                     {editingItem.item === 'Modelos de Anamnese' && (
                       <div className="space-y-4">
+                        <div className="p-4 bg-indigo-50/70 border border-indigo-100 rounded-2xl text-xs text-indigo-800 font-medium leading-relaxed">
+                          <strong className="font-black">1ª Parte (Enviada ao Paciente):</strong> Os modelos abaixo compõem a ficha inicial enviada automaticamente após a aquisição de pacote ou via WhatsApp. A <strong>2ª Parte (Entrevista Pessoal)</strong> é preenchida exclusivamente pelo terapeuta no prontuário durante o atendimento presencial.
+                        </div>
                         {/* Se estiver editando campos de um modelo */}
                         {editingTemplate ? (
                           <div className="space-y-4 animate-in slide-in-from-right-4 duration-300">
@@ -1390,15 +1379,18 @@ export default function ConfigPage() {
                           <div className="p-3 bg-amber-50 border border-amber-100 rounded-xl text-xs text-amber-800 font-medium flex-1 mr-4 flex flex-wrap gap-1 items-center">
                             <strong className="mr-1">Tags dinâmicas disponíveis:</strong>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{nome_paciente}}`}</code>
-                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{rg_paciente}}`}</code>
-                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{orgao_emissor_rg}}`}</code>
-                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{data_emissao_rg}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{cpf_paciente}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{nome_contratante}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{cpf_contratante}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{responsavel_nome}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{nome_terapeuta}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{registro_terapeuta}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{nome_terapia}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{quantidade_sessoes}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{quantidade_sessoes_extenso}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{valor_total}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{valor_total_extenso}}`}</code>
+                            <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{endereco_completo}}`}</code>
                             <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{`{{data_atual}}`}</code>
                           </div>
                           <button
@@ -1478,16 +1470,66 @@ export default function ConfigPage() {
                         </button>
                       </div>
                       {notifications.sessionReminders && (
-                        <div className="space-y-1.5 pt-2">
-                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">
-                            Mensagem de Lembrete (Use a tecla Enter para pular linha. Variáveis: {"{{nome}}"}, {"{{horario}}"}, {"{{terapeuta}}"}, {"{{modalidade}}"})
-                          </label>
+                        <div className="space-y-3 pt-2">
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">
+                              Mensagem de Lembrete (Disparada 24h antes da sessão)
+                            </label>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-500 mr-1">Clique para inserir:</span>
+                              {[
+                                { label: 'Nome', tag: '{{nome}}' },
+                                { label: 'Data', tag: '{{data}}' },
+                                { label: 'Horário', tag: '{{horario}}' },
+                                { label: 'Modalidade', tag: '{{modalidade}}' },
+                                { label: 'Terapeuta', tag: '{{terapeuta}}' },
+                                { label: 'Sala', tag: '{{sala}}' },
+                                { label: 'Local', tag: '{{local}}' },
+                              ].map(item => (
+                                <button
+                                  key={item.tag}
+                                  type="button"
+                                  onClick={() => {
+                                    const current = notifications.sessionReminderMessage || "Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento:\n📅 Data: {{data}}\n⏰ Horário: {{horario}}\n👤 Terapeuta: {{terapeuta}}\n📍 Modalidade: {{modalidade}}\n📍 Local: {{local}}\n\nConfirma sua presença?";
+                                    setNotifications({ ...notifications, sessionReminderMessage: `${current} ${item.tag}` });
+                                  }}
+                                  className="px-2.5 py-1 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-lg text-[11px] font-mono font-bold text-indigo-600 transition-colors cursor-pointer shadow-xs active:scale-95"
+                                  title={`Adicionar variável ${item.tag}`}
+                                >
+                                  +{item.tag}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
                           <textarea 
-                            rows={4} 
-                            value={notifications.sessionReminderMessage || "Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento AMANHÃ às {{horario}} com {{terapeuta}}.\n\nModalidade: {{modalidade}}\nConfirma sua presença?"} 
+                            rows={6} 
+                            value={notifications.sessionReminderMessage || "Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento:\n📅 Data: {{data}}\n⏰ Horário: {{horario}}\n👤 Terapeuta: {{terapeuta}}\n📍 Modalidade: {{modalidade}}\n📍 Local: {{local}}\n\nConfirma sua presença?"} 
                             onChange={e => setNotifications({...notifications, sessionReminderMessage: e.target.value})} 
                             className="w-full bg-white p-4 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-700 text-sm leading-relaxed" 
+                            placeholder="Digite o texto do lembrete via WhatsApp..."
                           />
+
+                          {/* Pré-visualização ao vivo do WhatsApp */}
+                          <div className="p-4 bg-slate-100 rounded-xl border border-slate-200 space-y-2">
+                            <p className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+                              💬 Pré-visualização de como o paciente receberá no WhatsApp:
+                            </p>
+                            <div className="bg-[#e7fedb] border border-[#d2f3be] p-4 rounded-2xl max-w-lg shadow-sm text-slate-800 text-xs sm:text-sm whitespace-pre-wrap leading-relaxed font-sans">
+                              {formatReminderTemplate(
+                                notifications.sessionReminderMessage || "Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento:\n📅 Data: {{data}}\n⏰ Horário: {{horario}}\n👤 Terapeuta: {{terapeuta}}\n📍 Modalidade: {{modalidade}}\n📍 Local: {{local}}\n\nConfirma sua presença?",
+                                {
+                                  nome: 'Diogo Albuquerque',
+                                  data: new Date(Date.now() + 24 * 60 * 60 * 1000).toLocaleDateString('pt-BR'),
+                                  horario: '08:50',
+                                  modalidade: 'Presencial',
+                                  terapeuta: 'Marcos Magalhães',
+                                  sala: 'Sala 1',
+                                  local: 'Av. Marginal Neblina, Neblina Shopping, 2º andar'
+                                }
+                              )}
+                            </div>
+                          </div>
                         </div>
                       )}
                     </div>

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Plus, Filter, MoreVertical, Phone, Mail, Calendar, X, Save, User, MapPin, FileText, History, AlertCircle, Heart, Clock, Download, Loader2, Activity, Award, DollarSign, ClipboardList, Send, CheckCircle2, Shield, TrendingUp, MessageCircle, File, Trash2, Edit, Copy, Check, ExternalLink, StickyNote } from 'lucide-react';
+import { Search, Plus, Filter, MoreVertical, Phone, Mail, Calendar, X, Save, User, MapPin, FileText, History, AlertCircle, Heart, Clock, Download, Loader2, Activity, Award, DollarSign, ClipboardList, Send, CheckCircle2, Shield, TrendingUp, MessageCircle, File, Trash2, Edit, Copy, Check, ExternalLink, StickyNote, Sparkles } from 'lucide-react';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from 'recharts';
 import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
@@ -7,8 +7,16 @@ import { createClient } from '@supabase/supabase-js';
 import { sendWhatsAppMessage } from '@/src/lib/whatsapp';
 import { getSystemBaseUrl } from '@/src/utils/systemUrl';
 import { useAuth } from '@/src/contexts/AuthContext';
-import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE } from '@/src/lib/contract';
+import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE, parseContractPrice } from '@/src/lib/contract';
 import PatientNotesModal from '@/src/components/patient/PatientNotesModal';
+import ClinicalEvaluationModal from '@/src/components/patient/ClinicalEvaluationModal';
+import {
+  DEFAULT_ANAMNESIS_FIELDS,
+  extractPart1Responses,
+  hasPart1Filled,
+  hasPart2Filled,
+  pickPatientAnamnesisTemplate
+} from '@/src/utils/anamnesisDefaults';
 
 export default function PatientList() {
   const [patients, setPatients] = useState<any[]>([]);
@@ -65,6 +73,8 @@ export default function PatientList() {
   const { user } = useAuth();
   const [therapistId, setTherapistId] = useState<string>('');
   const [editResponses, setEditResponses] = useState<Record<string, any>>({});
+  const [rawAnamnesisRecord, setRawAnamnesisRecord] = useState<any>(null);
+  const [showClinicalEvalModal, setShowClinicalEvalModal] = useState(false);
   const [activeTemplate, setActiveTemplate] = useState<any>(null);
   const [isResponsible, setIsResponsible] = useState<boolean>(false);
 
@@ -118,9 +128,9 @@ export default function PatientList() {
             address, address_number, neighborhood, city, state, profession, marital_status,
             guardian_name, guardian_cpf,
             patient_anamnesis ( id ),
-            patient_contracts ( status )
+            patient_contracts ( status ),
+            appointments ( id )
           `)
-          .neq('status', 'Lead')
           .order('created_at', { ascending: false })
           .range(from, from + step - 1);
 
@@ -132,6 +142,20 @@ export default function PatientList() {
         allPatients.push(...data);
         if (data.length < step) break;
         from += step;
+      }
+
+      // Auto-heal: promove para 'Ativo' qualquer lead que já tenha agendamento na clínica
+      const leadsToPromote = allPatients.filter(p => 
+        (p.status?.toLowerCase() === 'lead' || !p.status) && 
+        p.appointments && p.appointments.length > 0
+      );
+      if (leadsToPromote.length > 0) {
+        const ids = leadsToPromote.map(p => p.id);
+        supabase.from('patients').update({ status: 'Ativo' }).in('id', ids).then(
+          () => console.log('[PATIENT_LIST] Leads com agendamento promovidos para Ativo:', ids),
+          (err) => console.warn('[PATIENT_LIST] Erro ao promover:', err)
+        );
+        leadsToPromote.forEach(p => { p.status = 'Ativo'; });
       }
 
       setPatients(allPatients);
@@ -209,9 +233,10 @@ export default function PatientList() {
       } 
       else if (tab === 'anamnesis') {
         const { data: anaData } = await supabase.from('patient_anamnesis').select('*').eq('patient_id', patientId).maybeSingle();
+        setRawAnamnesisRecord(anaData || null);
         if (anaData) {
           setAnamnesis({ complaint: anaData.complaint || '', family_history: anaData.family_history || '', lifestyle: anaData.lifestyle || '' });
-          setEditResponses(anaData.responses || {});
+          setEditResponses(extractPart1Responses(anaData.responses));
         } else {
           setAnamnesis({ complaint: '', family_history: '', lifestyle: '' });
           setEditResponses({});
@@ -220,17 +245,18 @@ export default function PatientList() {
         let templateToLoad = null;
         if (anaData?.template_id) {
           const { data: tmpl } = await supabase.from('clinical_templates').select('*').eq('id', anaData.template_id).maybeSingle();
-          templateToLoad = tmpl;
-        } else {
+          if (tmpl && !String(tmpl.title || '').toLowerCase().includes('avaliação clínica')) {
+            templateToLoad = tmpl;
+          }
+        }
+        if (!templateToLoad) {
           const { data: activeTmpls } = await supabase
             .from('clinical_templates')
             .select('*')
             .eq('category', 'anamnesis')
             .eq('active', true)
             .order('created_at', { ascending: false });
-          if (activeTmpls && activeTmpls.length > 0) {
-            templateToLoad = activeTmpls[0];
-          }
+          templateToLoad = pickPatientAnamnesisTemplate(activeTmpls);
         }
         setActiveTemplate(templateToLoad);
       } 
@@ -659,13 +685,18 @@ export default function PatientList() {
       });
     }
 
-    const { data } = await supabase.from('patient_anamnesis').select('id').eq('patient_id', selectedPatient.id).maybeSingle();
+    const { data } = await supabase.from('patient_anamnesis').select('id, responses').eq('patient_id', selectedPatient.id).maybeSingle();
     
+    const mergedResponses = {
+      ...(data?.responses && typeof data.responses === 'object' ? data.responses : {}),
+      ...extractPart1Responses(editResponses),
+    };
+
     let error;
     const payload = {
       patient_id: selectedPatient.id,
       template_id: activeTemplate?.id || null,
-      responses: editResponses,
+      responses: mergedResponses,
       complaint: comp,
       family_history: fam,
       lifestyle: life,
@@ -683,7 +714,9 @@ export default function PatientList() {
     }
 
     if (!error) {
-      setToastMessage('Anamnese salva com sucesso!');
+      setToastMessage('1ª Parte da Anamnese salva com sucesso!');
+      const { data: refreshed } = await supabase.from('patient_anamnesis').select('*').eq('patient_id', selectedPatient.id).maybeSingle();
+      setRawAnamnesisRecord(refreshed || null);
     } else {
       setToastMessage('Erro ao salvar anamnese.');
     }
@@ -1024,7 +1057,7 @@ export default function PatientList() {
         package: {
           total_sessions: Number(contractData.total_sessions) || 8,
           extension_sessions: Number(contractData.extension_sessions) || 0,
-          price: parseFloat(contractData.price.replace(',', '.')) || 0,
+          price: parseContractPrice(contractData.price),
           service_name: contractData.service_name || 'Terapias Integrativas',
           title: contractData.service_name || 'Terapias Integrativas',
         },
@@ -1115,6 +1148,10 @@ export default function PatientList() {
 
       if (!matchesSearch) return false;
     }
+
+    // Se ainda constar como lead e não tiver nenhum agendamento, oculta do quadro clínico
+    const hasAppointments = Array.isArray(p.appointments) ? p.appointments.length > 0 : !!p.appointments;
+    if (p.status?.toLowerCase() === 'lead' && !hasAppointments) return false;
 
     if (filterStatus === 'ativo') return p.status === 'Ativo';
     if (filterStatus === 'inativo') return p.status !== 'Ativo';
@@ -1640,11 +1677,76 @@ export default function PatientList() {
                       </p>
                     </div>
                   ) : (
-                    // Show full template editor for admin and responsible therapist
+                    // Show two-part anamnesis: Part 2 (Therapist Interview) + Part 1 (Patient Intake)
                     <div className="space-y-8">
-                      {activeTemplate && activeTemplate.fields && activeTemplate.fields.length > 0 ? (
-                        // Render dynamic template fields
-                        activeTemplate.fields.map((field: any, index: number) => {
+                      {/* 2ª PARTE: ENTREVISTA PESSOAL DO TERAPEUTA */}
+                      <div className="p-6 bg-gradient-to-br from-indigo-50/90 via-white to-violet-50/60 rounded-[2rem] border border-indigo-200/80 shadow-sm space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h5 className="text-base font-black text-slate-900">2ª Parte — Entrevista Pessoal (Terapeuta)</h5>
+                              <span className={cn(
+                                "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider",
+                                hasPart2Filled(rawAnamnesisRecord)
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : "bg-amber-100 text-amber-700"
+                              )}>
+                                {hasPart2Filled(rawAnamnesisRecord) ? 'Preenchida' : 'Pendente de Entrevista'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-500 font-medium mt-1">
+                              Complemento preenchido pelo profissional em entrevista pessoal com o paciente (Linha do Tempo, Barômetro, Anamnese Clínica, HTP, Demanda e Programa).
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowClinicalEvalModal(true)}
+                            className="px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl text-xs font-black shadow-lg shadow-indigo-100 transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer active:scale-95"
+                          >
+                            <Sparkles className="w-4 h-4" />
+                            {hasPart2Filled(rawAnamnesisRecord) ? 'Editar 2ª Parte (Entrevista)' : 'Preencher 2ª Parte (Entrevista)'}
+                          </button>
+                        </div>
+
+                        {hasPart2Filled(rawAnamnesisRecord) && rawAnamnesisRecord?.responses?.clinical_evaluation && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-indigo-100">
+                            {rawAnamnesisRecord.responses.clinical_evaluation.defined_demand && (
+                              <div className="p-3.5 bg-white rounded-2xl border border-indigo-100">
+                                <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest mb-1">Demanda Definida</p>
+                                <p className="text-xs font-semibold text-slate-700 whitespace-pre-wrap line-clamp-3">{rawAnamnesisRecord.responses.clinical_evaluation.defined_demand}</p>
+                              </div>
+                            )}
+                            {rawAnamnesisRecord.responses.clinical_evaluation.therapeutic_program && (
+                              <div className="p-3.5 bg-white rounded-2xl border border-emerald-100">
+                                <p className="text-[10px] font-black text-emerald-700 uppercase tracking-widest mb-1">Programa Terapêutico</p>
+                                <p className="text-xs font-semibold text-slate-700 whitespace-pre-wrap line-clamp-3">{rawAnamnesisRecord.responses.clinical_evaluation.therapeutic_program}</p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 1ª PARTE: FICHA INICIAL DO PACIENTE */}
+                      <div className="p-5 bg-slate-50/70 rounded-2xl border border-slate-200/70 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h5 className="text-sm font-black text-slate-800">1ª Parte — Ficha Inicial (Enviada ao Paciente)</h5>
+                            <span className={cn(
+                              "px-2 py-0.5 rounded-full text-[10px] font-black uppercase",
+                              hasPart1Filled(rawAnamnesisRecord) ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-200/70 text-slate-500"
+                            )}>
+                              {hasPart1Filled(rawAnamnesisRecord) ? 'Preenchida' : 'Aguardando'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 font-medium mt-0.5">Triagem prévia respondida pelo paciente no link após aquisição do pacote (não conta como avaliação clínica).</p>
+                        </div>
+                      </div>
+
+                      {(() => {
+                        const part1Fields = activeTemplate?.fields && activeTemplate.fields.length > 0
+                          ? activeTemplate.fields
+                          : DEFAULT_ANAMNESIS_FIELDS;
+                        return part1Fields.map((field: any, index: number) => {
                           const val = editResponses[field.id] !== undefined ? editResponses[field.id] : '';
                           return (
                             <section key={field.id} className="space-y-3">
@@ -1725,51 +1827,8 @@ export default function PatientList() {
                               )}
                             </section>
                           );
-                        })
-                      ) : (
-                        // Render legacy fallback
-                        <>
-                          <section className="space-y-3">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                              <AlertCircle className="w-3 h-3" /> Queixa Principal & Motivo da Busca
-                            </label>
-                            <textarea 
-                              value={anamnesis.complaint}
-                              onChange={(e) => setAnamnesis({...anamnesis, complaint: e.target.value})}
-                              className="w-full p-6 bg-slate-50 border border-slate-200 rounded-[2rem] text-slate-700 font-medium leading-relaxed focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all outline-none"
-                              rows={5}
-                              placeholder="Descreva a queixa principal do paciente..."
-                            />
-                          </section>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                             <section className="space-y-3">
-                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                                <Heart className="w-3 h-3" /> Histórico Familiar / Genograma
-                              </label>
-                              <textarea 
-                                value={anamnesis.family_history}
-                                onChange={(e) => setAnamnesis({...anamnesis, family_history: e.target.value})}
-                                className="w-full p-6 bg-slate-50 border border-slate-200 rounded-[2rem] text-slate-700 font-medium leading-relaxed focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all outline-none"
-                                rows={4}
-                                placeholder="Dinâmica familiar, doenças genéticas..."
-                              />
-                            </section>
-                            <section className="space-y-3">
-                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                                <MapPin className="w-3 h-3" /> Estilo de Vida & Hábitos
-                              </label>
-                              <textarea 
-                                value={anamnesis.lifestyle}
-                                onChange={(e) => setAnamnesis({...anamnesis, lifestyle: e.target.value})}
-                                className="w-full p-6 bg-slate-50 border border-slate-200 rounded-[2rem] text-slate-700 font-medium leading-relaxed focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all outline-none"
-                                rows={4}
-                                placeholder="Rotina, vícios, sono, alimentação..."
-                              />
-                            </section>
-                          </div>
-                        </>
-                      )}
+                        });
+                      })()}
 
                       <div className="pt-6 border-t border-slate-100 flex justify-end">
                         <button 
@@ -1778,7 +1837,7 @@ export default function PatientList() {
                           className="px-10 py-4 bg-indigo-600 text-white rounded-[1.5rem] font-bold shadow-xl shadow-indigo-100 hover:bg-indigo-700 transition-all flex items-center gap-2 disabled:opacity-50"
                         >
                           {saving ? <Loader2 className="w-5 h-5 animate-spin" /> : <Save className="w-5 h-5" />}
-                          Salvar Anamnese
+                          Salvar 1ª Parte da Anamnese
                         </button>
                       </div>
                     </div>
@@ -3084,6 +3143,17 @@ export default function PatientList() {
         onClose={() => setNotesPatient(null)}
         onNoteAdded={() => fetchPatients()}
       />
+
+      {/* Modal 2ª Parte: Entrevista Pessoal / Avaliação Clínica */}
+      {showClinicalEvalModal && selectedPatient && (
+        <ClinicalEvaluationModal
+          isOpen={showClinicalEvalModal}
+          onClose={() => setShowClinicalEvalModal(false)}
+          patientId={selectedPatient.id}
+          patientName={selectedPatient.name || 'Paciente'}
+          onSaved={() => loadTabContent('anamnesis', selectedPatient.id)}
+        />
+      )}
 
     </div>
   );

@@ -4,6 +4,9 @@ import { fileURLToPath } from "url";
 import fs from "fs";
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
+import { formatReminderTemplate, buildAppointmentLocationText } from "./src/utils/templateReplacer.ts";
+import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE } from "./src/lib/contract.ts";
+import { DEFAULT_ANAMNESIS_FIELDS, extractPart1Responses, pickPatientAnamnesisTemplate } from "./src/utils/anamnesisDefaults.ts";
 
 dotenv.config();
 
@@ -528,11 +531,10 @@ async function startServer() {
         .select(`
           id, name, email, phone, cpf, cep, gender, birth_date, status, created_at,
           address, address_number, neighborhood, city, state, profession, marital_status,
-          guardian_name, guardian_cpf,
+          guardian_name, guardian_cpf, therapist_id,
           patient_anamnesis ( id ),
           patient_contracts ( status )
         `)
-        .neq('status', 'Lead')
         .order('created_at', { ascending: false });
 
       if (error) {
@@ -550,7 +552,7 @@ async function startServer() {
 
           const allowedPatientIds = new Set((appts || []).map((a: any) => a.patient_id).filter(Boolean));
 
-          result = result.filter((p: any) => allowedPatientIds.has(p.id));
+          result = result.filter((p: any) => allowedPatientIds.has(p.id) || p.therapist_id === myTId);
         } else {
           result = [];
         }
@@ -1125,7 +1127,7 @@ async function startServer() {
         return res.status(404).json({ error: "Paciente não encontrado ou link inválido." });
       }
 
-      // 2. Obter template ativo de anamnese
+      // 2. Obter template ativo de anamnese (Parte 1 - Paciente)
       const { data: templates } = await supabase
         .from('clinical_templates')
         .select('*')
@@ -1133,7 +1135,7 @@ async function startServer() {
         .eq('active', true)
         .order('created_at', { ascending: false });
 
-      let selectedTemplate = templates && templates.length > 0 ? templates[0] : null;
+      let selectedTemplate = pickPatientAnamnesisTemplate(templates);
 
       // 3. Buscar anamnese existente se houver
       const { data: ana } = await supabase
@@ -1148,16 +1150,26 @@ async function startServer() {
           .select('*')
           .eq('id', ana.template_id)
           .maybeSingle();
-        if (specTemplate) {
+        if (specTemplate && pickPatientAnamnesisTemplate([specTemplate, ...(templates || [])])?.id === specTemplate.id) {
           selectedTemplate = specTemplate;
         }
+      }
+
+      // Garante fallback para os campos padrão caso nenhum template esteja cadastrado
+      if (!selectedTemplate || !Array.isArray(selectedTemplate.fields) || selectedTemplate.fields.length === 0) {
+        selectedTemplate = {
+          id: selectedTemplate?.id || null,
+          title: selectedTemplate?.title || 'Anamnese Inicial Padrão',
+          category: 'anamnesis',
+          fields: DEFAULT_ANAMNESIS_FIELDS
+        };
       }
 
       return res.json({
         patientName: patient.name,
         patientId: patient.id,
         template: selectedTemplate,
-        responses: ana?.responses || {},
+        responses: extractPart1Responses(ana?.responses),
         complaint: ana?.complaint || '',
         familyHistory: ana?.family_history || '',
         lifestyle: ana?.lifestyle || ''
@@ -1200,20 +1212,27 @@ async function startServer() {
         return res.status(404).json({ error: "Paciente não encontrado ou link inválido." });
       }
 
-      // 2. Verificar se já existe registro de anamnese
+      // 2. Verificar se já existe registro de anamnese e preservar Parte 2 (avaliação do terapeuta)
       const { data: existing } = await supabase
         .from('patient_anamnesis')
-        .select('id')
+        .select('id, responses, complaint, family_history, lifestyle, template_id')
         .eq('patient_id', patient.id)
         .maybeSingle();
 
+      const part1Responses = extractPart1Responses(responses);
+      const mergedResponses = {
+        ...(existing?.responses && typeof existing.responses === 'object' ? existing.responses : {}),
+        ...part1Responses,
+        part1_submitted_at: new Date().toISOString(),
+      };
+
       const payload = {
         patient_id: patient.id,
-        template_id: templateId || null,
-        responses: responses || {},
-        complaint: complaint || '',
-        family_history: familyHistory || '',
-        lifestyle: lifestyle || '',
+        template_id: templateId || existing?.template_id || null,
+        responses: mergedResponses,
+        complaint: complaint || existing?.complaint || '',
+        family_history: familyHistory || existing?.family_history || '',
+        lifestyle: lifestyle || existing?.lifestyle || '',
         updated_at: new Date().toISOString(),
       };
 
@@ -1239,6 +1258,70 @@ async function startServer() {
     } catch (err: any) {
       console.error("[PUBLIC ANAMNESE POST] Erro:", err);
       return res.status(500).json({ error: "Erro interno ao salvar a anamnese." });
+    }
+  });
+
+  // --- PUBLIC SECURE CONTRACT ENDPOINTS (RLS-independent fallback) ---
+  app.get("/api/public/contracts/:id", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!id) {
+        return res.status(400).json({ error: "ID do contrato é obrigatório." });
+      }
+
+      const { data: contract, error } = await supabase
+        .from('patient_contracts')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (error) {
+        console.error("[PUBLIC CONTRACT GET] DB Error:", error);
+        return res.status(500).json({ error: "Erro ao consultar contrato." });
+      }
+
+      if (!contract) {
+        return res.status(404).json({ error: "Contrato não encontrado ou expirado." });
+      }
+
+      return res.json(contract);
+    } catch (err: any) {
+      console.error("[PUBLIC CONTRACT GET] Erro:", err);
+      return res.status(500).json({ error: "Erro interno ao carregar contrato." });
+    }
+  });
+
+  app.post("/api/public/contracts/:id/sign", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!id) {
+        return res.status(400).json({ error: "ID do contrato é obrigatório." });
+      }
+
+      const { ip } = req.body || {};
+      const clientIp = ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'Desconhecido';
+
+      const now = new Date().toISOString();
+      const { data, error } = await supabase
+        .from('patient_contracts')
+        .update({
+          status: 'signed',
+          signed_at: now,
+          signature_ip: String(clientIp)
+        })
+        .eq('id', id)
+        .select()
+        .maybeSingle();
+
+      if (error) {
+        console.error("[PUBLIC CONTRACT SIGN] DB Error:", error);
+        return res.status(500).json({ error: "Erro ao registrar assinatura." });
+      }
+
+      return res.json({ success: true, contract: data });
+    } catch (err: any) {
+      console.error("[PUBLIC CONTRACT SIGN] Erro:", err);
+      return res.status(500).json({ error: "Erro interno ao assinar contrato." });
     }
   });
 
@@ -1836,7 +1919,7 @@ async function runDailyRemindersBackend() {
 
     const { data: appointments, error } = await supabase
       .from('appointments')
-      .select('*, patients(id, phone, name), therapists(name, phone)')
+      .select('*, patients(id, phone, name), therapists(name, phone), rooms(name)')
       .gte('start_time', startOfTomorrow)
       .lt('start_time', startOfDayAfter)
       .eq('status', 'scheduled');
@@ -1846,12 +1929,51 @@ async function runDailyRemindersBackend() {
       return;
     }
 
-    const reminderTpl = config.sessionReminderMessage || 'Olá, {{nome}}! 🌟 Passando para lembrar do seu agendamento AMANHÃ às {{horario}} com {{terapeuta}}. Modalidade: {{modalidade}}. Confirma sua presença? Responda com SIM ou NÃO.';
+    const reminderTpl = config.sessionReminderMessage || 'Olá, {{nome}}! 🌟\n\nPassando para lembrar do seu agendamento:\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n👤 *Terapeuta:* {{terapeuta}}\n📍 *Modalidade:* {{modalidade}}\n📍 *Local:* {{local}}\n\nConfirma sua presença? Responda com SIM ou NÃO.';
+
+    let clinicAddress = 'Av. Marginal Neblina, Neblina Shopping, 2º andar';
+    try {
+      const { data: clinicProfileSett } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'clinic_profile')
+        .maybeSingle();
+      if (clinicProfileSett?.value?.address && clinicProfileSett.value.address.trim() !== '') {
+        clinicAddress = clinicProfileSett.value.address.trim();
+      }
+    } catch (err) {
+      console.error('[WORKER][REMINDERS] Erro ao buscar endereço da clínica:', err);
+    }
 
     if (appointments && appointments.length > 0) {
       console.log(`[WORKER][REMINDERS] Found ${appointments.length} appointments for tomorrow.`);
       for (const app of appointments) {
         const time = new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+        const date = new Date(app.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+        const modality = app.type || 'Presencial';
+        const roomName = app.rooms?.name || '';
+        const local = buildAppointmentLocationText(modality, clinicAddress, roomName, app.meet_link);
+
+        // Lembrete para Locação de Sala (Terceiro)
+        if (app.is_room_rental && app.renter_phone) {
+          const renterName = app.renter_name || 'Cliente';
+          const { data: existingRentalLog } = await supabase
+            .from('communications_log')
+            .select('id')
+            .eq('trigger_event', 'room_rental_reminder')
+            .ilike('content', `%${renterName}%`)
+            .gte('created_at', startOfTodayUTC)
+            .limit(1);
+
+          if (!existingRentalLog || existingRentalLog.length === 0) {
+            const msgRental = `Olá, *${renterName.split(' ')[0]}*! 🔑\n\nLembrete da sua locação de sala na *Clínica Tzion Terapias*:\n\n📅 *Data:* ${date}\n⏰ *Horário:* ${time}\n📍 *Local:* ${local}\n\nTe esperamos! 💙`;
+            await sendWhatsAppBackend(null, app.renter_phone, msgRental, 'room_rental_reminder');
+          }
+          continue;
+        }
+
+        const patientName = app.patients?.name || 'Paciente';
+        const therapistName = app.therapists?.name || 'seu terapeuta';
 
         // Lembrete para o Paciente com deduplicação
         if (app.patients?.phone && app.patients.id) {
@@ -1864,11 +1986,16 @@ async function runDailyRemindersBackend() {
             .limit(1);
 
           if (!existingPatientLog || existingPatientLog.length === 0) {
-            const msgPatient = reminderTpl
-              .replace(/\{\{nome\}\}/g, app.patients.name || 'Paciente')
-              .replace(/\{\{horario\}\}/g, time)
-              .replace(/\{\{terapeuta\}\}/g, app.therapists?.name || 'seu terapeuta')
-              .replace(/\{\{modalidade\}\}/g, app.type || 'Presencial');
+            const msgPatient = formatReminderTemplate(reminderTpl, {
+              nome: patientName,
+              data: date,
+              horario: time,
+              modalidade: modality,
+              terapeuta: therapistName,
+              local: local,
+              sala: roomName,
+              link: app.meet_link
+            });
 
             await sendWhatsAppBackend(app.patients.id, app.patients.phone, msgPatient, 'appointment_reminder');
           } else {
@@ -1887,7 +2014,18 @@ async function runDailyRemindersBackend() {
             .limit(1);
 
           if (!existingTherapistLog || existingTherapistLog.length === 0) {
-            const msgTherapist = `Olá, ${app.therapists.name}! 📅 Lembrete de Agenda: Você tem uma sessão AMANHÃ às ${time} com o paciente ${app.patients.name}. Modalidade: ${app.type || 'Presencial'}. Prepare-se!`;
+            const defaultTherapistTpl = 'Olá, {{terapeuta}}! 📅\n\nLembrete de Agenda na *Clínica Tzion Terapias*:\n👤 *Paciente:* {{nome}}\n📅 *Data:* {{data}}\n⏰ *Horário:* {{horario}}\n📍 *Modalidade:* {{modalidade}}\n📍 *Local:* {{local}}\n\nBom atendimento! 💙';
+            const therapistTpl = config.sessionReminderMessageTherapist || defaultTherapistTpl;
+            const msgTherapist = formatReminderTemplate(therapistTpl, {
+              nome: patientName,
+              data: date,
+              horario: time,
+              modalidade: modality,
+              terapeuta: therapistName,
+              local: local,
+              sala: roomName,
+              link: app.meet_link
+            });
             await sendWhatsAppBackend(null, app.therapists.phone, msgTherapist, 'appointment_reminder_therapist');
           } else {
             console.log(`[WORKER][REMINDERS] Lembrete para terapeuta sobre paciente ${app.patients.name} já enviado hoje. Pulando.`);
@@ -1945,7 +2083,8 @@ async function runDailyBirthdaysBackend() {
               .limit(1);
 
             if (!existingBday || existingBday.length === 0) {
-              const msg = (config.birthdayMessage || 'Olá, {{nome}}! 🎂✨\nA equipe da Tzion Terapias deseja um feliz aniversário! Que este novo ano seja repleto de evolução, paz e conquistas. Parabéns!').replace(/\{\{nome\}\}/g, p.name || 'Paciente');
+              const msg = (config.birthdayMessage || 'Olá, {{nome}}! 🎂✨\nA equipe da Tzion Terapias deseja um feliz aniversário! Que este novo ano seja repleto de evolução, paz e conquistas. Parabéns!')
+                .replace(/\{\{\s*(nome|nome_paciente|paciente)\s*\}\}/gi, p.name || 'Paciente');
               await sendWhatsAppBackend(p.id, p.phone, msg, 'birthday_wishes');
             } else {
               console.log(`[WORKER][REMINDERS] Aniversário já enviado hoje para o paciente ${p.name}. Pulando.`);
@@ -2092,9 +2231,10 @@ async function startRetentionWorker() {
 
 async function sendWhatsAppBackend(patientId: string | null, phone: string, message: string, triggerEvent: string) {
   const isProduction = true;
-  const apiKey = process.env.VITE_EVOLUTION_GLOBAL_KEY || DEFAULT_EVOLUTION_GLOBAL_KEY;
-  const apiUrl = process.env.VITE_EVOLUTION_API_URL || DEFAULT_EVOLUTION_API_URL;
-  const instance = process.env.VITE_EVOLUTION_INSTANCE_NAME || DEFAULT_EVOLUTION_INSTANCE_NAME;
+  const config = await getEvolutionConfig();
+  const apiKey = config.apiKey;
+  const apiUrl = config.apiUrl;
+  const instance = config.instanceName;
 
   let status = 'failed';
 
@@ -2193,19 +2333,39 @@ async function activatePendingPackagesForPatient(patientId: string) {
           .from('settings')
           .select('value')
           .eq('key', 'contract_template')
-          .single();
+          .maybeSingle();
 
-        let tpl = setts?.value || 'Contrato Tzion — Paciente: {{nome_paciente}}, Data: {{data_atual}}.';
-        tpl = tpl
-          .replace(/\{\{nome_paciente\}\}/g, patient.name || '')
-          .replace(/\{\{cpf_paciente\}\}/g, patient.cpf || '')
-          .replace(/\{\{data_atual\}\}/g, new Date().toLocaleDateString('pt-BR'));
+        const rawTpl = setts?.value || DEFAULT_CONTRACT_TEMPLATE;
+
+        let therapistData: any = null;
+        if (patient.therapist_id) {
+          const { data: th } = await supabase
+            .from('users')
+            .select('name, professional_registration')
+            .eq('id', patient.therapist_id)
+            .maybeSingle();
+          if (th) therapistData = th;
+        }
+
+        const filledContent = fillContractTemplate(rawTpl, {
+          patient,
+          package: {
+            ...pkg,
+            total_sessions: service.sessions || pkg.total_sessions || 8,
+            price: pkg.price || service.price || 0,
+            service_name: service.name || 'Pacote de Sessões Terapêuticas'
+          },
+          therapist: therapistData || {
+            name: 'Marcos Dany Teixeira Magalhães',
+            professional_registration: 'CRTH-BR 6793'
+          }
+        });
 
         const { data: contract, error: contractErr } = await supabase
           .from('patient_contracts')
           .insert({
             patient_id: patient.id,
-            content: tpl,
+            content: filledContent,
             status: 'pending',
           })
           .select()

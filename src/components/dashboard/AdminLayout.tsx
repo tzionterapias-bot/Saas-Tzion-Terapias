@@ -277,19 +277,29 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         });
       }
 
-      // 2. Buscar agendamentos de hoje para lembrete de sessão
+      // 2. Buscar agendamentos de hoje para lembrete de sessão (com data, hora e local/sala)
       const { data: todayAppts } = await supabase
         .from('appointments')
-        .select('id')
+        .select('id, start_time, type, is_room_rental, renter_name, patients(name), rooms(name)')
         .gte('start_time', `${todayBRT}T00:00:00`)
-        .lte('start_time', `${todayBRT}T23:59:59`);
+        .lte('start_time', `${todayBRT}T23:59:59`)
+        .neq('status', 'cancelled')
+        .order('start_time', { ascending: true });
       
       const sessionsCount = todayAppts?.length || 0;
-      if (sessionsCount > 0) {
+      if (sessionsCount > 0 && todayAppts) {
+        const previewLines = todayAppts.slice(0, 3).map((a: any) => {
+          const dStr = new Date(a.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+          const tStr = new Date(a.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+          const who = a.is_room_rental ? `Locação (${a.renter_name || 'Terceiro'})` : (a.patients?.name || 'Paciente');
+          const loc = a.type === 'Online' ? 'Online' : (a.rooms?.name ? `Presencial • ${a.rooms.name}` : 'Presencial');
+          return `${who} — ${dStr} às ${tStr} (${loc})`;
+        });
+        const extra = sessionsCount > 3 ? ` +${sessionsCount - 3} outra(s)` : '';
         list.push({
           id: `sessions-today-${sessionsCount}`,
-          title: 'Lembrete de Sessão',
-          description: `Você tem ${sessionsCount} ${sessionsCount === 1 ? 'sessão programada' : 'sessões programadas'} para hoje.`
+          title: `Lembrete de Sessão (${sessionsCount} hoje)`,
+          description: `${previewLines.join(' | ')}${extra}`
         });
       }
 

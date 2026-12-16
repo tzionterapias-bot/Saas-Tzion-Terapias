@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { PlayCircle, Clock, Save, FileText, User, Search, CheckCircle2, AlertCircle, X, ChevronRight, History, Calendar, ExternalLink, Plus, Loader2, MessageSquare, Heart, Edit, Send, Image as ImageIcon, Mic, Paperclip, Trash2, UploadCloud, Music, FileCheck } from 'lucide-react';
+import { PlayCircle, Clock, Save, FileText, User, Search, CheckCircle2, AlertCircle, X, ChevronRight, History, Calendar, ExternalLink, Plus, Loader2, MessageSquare, Heart, Edit, Send, Image as ImageIcon, Mic, Paperclip, Trash2, UploadCloud, Music, FileCheck, Sparkles } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
 import { useActiveSession } from '@/src/contexts/ActiveSessionContext';
 import { useAuth } from '@/src/contexts/AuthContext';
 import PatientProfileModal from '@/src/components/patient/PatientProfileModal';
+import ClinicalEvaluationModal from '@/src/components/patient/ClinicalEvaluationModal';
+import { DEFAULT_CLINICAL_EVALUATION_TEMPLATE } from '@/src/utils/clinicalEvaluation';
 
 export default function SessionLogger() {
   const { user } = useAuth();
@@ -22,6 +24,7 @@ export default function SessionLogger() {
   const [fullPatientData, setFullPatientData] = useState<any | null>(null);
   const [loadingPatientProfile, setLoadingPatientProfile] = useState(false);
   const [showLastGuidance, setShowLastGuidance] = useState(false);
+  const [showClinicalEvaluationModal, setShowClinicalEvaluationModal] = useState(false);
 
   const handleOpenPatientProfile = async () => {
     const targetPatientId = selectedPatient?.patientId;
@@ -716,6 +719,38 @@ export default function SessionLogger() {
             
             {workspaceTab === 'evolution' ? (
               <div className="space-y-6">
+                {/* Roteiro de Avaliação / Anamnese Rápida */}
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-gradient-to-r from-indigo-50/80 via-white to-amber-50/60 rounded-2xl border border-indigo-100 shadow-sm">
+                  <div className="flex items-center gap-2.5">
+                    <span className="p-2 bg-indigo-600 text-white rounded-xl text-xs font-bold shadow-sm shadow-indigo-200">📋</span>
+                    <div>
+                      <span className="text-xs font-black text-slate-800">Roteiro de Avaliação Terapêutica</span>
+                      <p className="text-[10px] text-slate-500 font-medium">Linha do Tempo, Quem é Você, HTP e Programa</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowClinicalEvaluationModal(true)}
+                      className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Preencher Formulário Clínico</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (notes && !confirm('Deseja inserir o modelo estruturado de avaliação nas anotações atuais?')) return;
+                        setNotes(prev => prev ? `${prev}\n\n${DEFAULT_CLINICAL_EVALUATION_TEMPLATE}` : DEFAULT_CLINICAL_EVALUATION_TEMPLATE);
+                      }}
+                      className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold border border-slate-200 transition-all flex items-center gap-1 active:scale-95 cursor-pointer shadow-sm"
+                      title="Inserir modelo de texto diretamente no bloco de anotações"
+                    >
+                      <span>Colar Roteiro no Bloco</span>
+                    </button>
+                  </div>
+                </div>
+
                 <textarea 
                   rows={8}
                   value={notes}
@@ -1260,6 +1295,21 @@ export default function SessionLogger() {
             </button>
           </div>
         </div>
+      )}
+
+      {/* Clinical Evaluation Modal */}
+      {showClinicalEvaluationModal && selectedPatient && (
+        <ClinicalEvaluationModal
+          isOpen={showClinicalEvaluationModal}
+          onClose={() => setShowClinicalEvaluationModal(false)}
+          patientId={selectedPatient.patientId}
+          patientName={selectedPatient.patient || 'Paciente'}
+          onApplyToNotes={(formattedText) => {
+            setNotes(prev => prev ? `${prev}\n\n${formattedText}` : formattedText);
+            setToastMessage('Avaliação inserida com sucesso nas anotações da sessão!');
+            setTimeout(() => setToastMessage(null), 3000);
+          }}
+        />
       )}
 
       {/* Patient Profile 360 Modal */}

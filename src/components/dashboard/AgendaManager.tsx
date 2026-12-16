@@ -6,11 +6,15 @@ import { supabase } from '@/src/lib/supabase';
 import { useAuth } from '@/src/contexts/AuthContext';
 import { playRoomReleasedChime, playCheckinChime } from '@/src/lib/soundAlerts';
 import PatientNotesModal from '@/src/components/patient/PatientNotesModal';
+import { buildAppointmentLocationText, formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
 
 interface Appointment {
   id: string;
-  patient_id: string;
-  therapist_id: string;
+  patient_id: string | null;
+  therapist_id: string | null;
+  room_id?: string | null;
+  room_name?: string | null;
+  room_color?: string | null;
   patient_name: string;
   therapist_name: string;
   start_time: string;
@@ -22,6 +26,13 @@ interface Appointment {
   google_event_id?: string;
   package_id?: string | null;
   package_name?: string | null;
+  session_category?: string | null;
+  session_number?: number | null;
+  is_room_rental?: boolean;
+  renter_name?: string | null;
+  renter_phone?: string | null;
+  renter_document?: string | null;
+  rental_value?: number | null;
 }
 
 export default function AgendaManager() {
@@ -68,12 +79,27 @@ export default function AgendaManager() {
     recurrence: 'semanal',
     batch_dates: [] as {date: string, time: string}[],
     session_category: 'sessao_avulsa',
-    session_number: 1
+    session_number: 1,
+    is_room_rental: false,
+    renter_name: '',
+    renter_phone: '',
+    renter_document: '',
+    rental_value: '',
+    rental_duration_hours: 1,
+    record_financial: false,
+    notes: ''
   });
 
   // Reschedule State
   const [reschedulingAppt, setReschedulingAppt] = useState<Appointment | null>(null);
-  const [rescheduleData, setRescheduleData] = useState({ date: '', time: '' });
+  const [rescheduleData, setRescheduleData] = useState<any>({
+    date: '',
+    time: '',
+    type: 'Presencial',
+    room_id: '',
+    session_category: 'sessao_avulsa',
+    session_number: 1
+  });
   const [rescheduleSlots, setRescheduleSlots] = useState<string[]>([]);
   const [cancelConfirmationAppt, setCancelConfirmationAppt] = useState<Appointment | null>(null);
 
@@ -109,7 +135,7 @@ export default function AgendaManager() {
       }
 
       let apptQuery = supabase.from('appointments')
-        .select('*, patients(name), therapists(name), patient_packages(id, total_sessions, used_sessions, services(name))')
+        .select('*, patients(name), therapists(name), rooms(id, name, color), patient_packages(id, total_sessions, used_sessions, services(name))')
         .gte('start_time', startStr)
         .lte('start_time', endStr)
         .order('start_time', { ascending: true });
@@ -199,16 +225,31 @@ export default function AgendaManager() {
         id: a.id,
         patient_id: a.patient_id,
         therapist_id: a.therapist_id,
-        patient_name: a.patients?.name || 'Paciente Não Encontrado',
-        therapist_name: a.therapists?.name || 'Terapeuta',
+        room_id: a.room_id || null,
+        room_name: a.rooms?.name || null,
+        room_color: a.rooms?.color || null,
+        patient_name: a.is_room_rental
+          ? (a.renter_name || 'Terceiro (Locação de Sala)')
+          : (a.patients?.name || 'Paciente Não Encontrado'),
+        therapist_name: a.is_room_rental
+          ? 'Locação de Sala (Terceiro)'
+          : (a.therapists?.name || 'Terapeuta'),
         start_time: a.start_time,
         end_time: a.end_time,
         type: a.type || 'Presencial',
         meet_link: a.meet_link,
         status: a.status,
         notes: a.notes,
+        google_event_id: a.google_event_id,
         package_id: a.package_id || null,
         package_name: a.patient_packages?.services?.name || null,
+        session_category: a.session_category || 'sessao_avulsa',
+        session_number: a.session_number ?? null,
+        is_room_rental: Boolean(a.is_room_rental),
+        renter_name: a.renter_name || null,
+        renter_phone: a.renter_phone || null,
+        renter_document: a.renter_document || null,
+        rental_value: a.rental_value ?? null,
       }));
 
       setAppointments(formatted);
@@ -221,7 +262,7 @@ export default function AgendaManager() {
   };
 
   
-  const handleOpenWizard = () => {
+  const handleOpenWizard = (openAsRoomRental = false) => {
      setWizardStep(1);
      setNewAppt({
         patient_id: '',
@@ -235,7 +276,17 @@ export default function AgendaManager() {
         batch_schedule: false,
         batch_count: 4,
         recurrence: 'semanal',
-        batch_dates: []
+        batch_dates: [],
+        session_category: openAsRoomRental ? 'locacao_sala' : 'sessao_avulsa',
+        session_number: 1,
+        is_room_rental: openAsRoomRental,
+        renter_name: '',
+        renter_phone: '',
+        renter_document: '',
+        rental_value: '',
+        rental_duration_hours: 1,
+        record_financial: false,
+        notes: ''
      });
      setErrorMsg(null);
      setShowModal(true);
@@ -271,21 +322,30 @@ export default function AgendaManager() {
   };
 
   useEffect(() => {
-    if (newAppt.date && newAppt.therapist_id && wizardStep === 2) {
+    const canCheckSlots = newAppt.is_room_rental
+      ? (newAppt.date && newAppt.room_id && wizardStep === 2)
+      : (newAppt.date && newAppt.therapist_id && wizardStep === 2);
+
+    if (canCheckSlots) {
        const allSlots = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00'];
-       
+       const durationHours = newAppt.is_room_rental ? Math.max(1, Number(newAppt.rental_duration_hours) || 1) : 1;
+
        const conflicts = appointments.filter(a => {
-           if (a.therapist_id !== newAppt.therapist_id) return false;
            if (a.status === 'cancelled') return false;
-           
-           // Filtra grosseiramente pelo mesmo dia para evitar checar toda a base
            const d = new Date(a.start_time);
            const localDate = `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
-           return localDate === newAppt.date;
+           if (localDate !== newAppt.date) return false;
+
+           if (newAppt.is_room_rental) {
+             return a.room_id === newAppt.room_id && a.type !== 'Online';
+           }
+           const therapistConflict = a.therapist_id === newAppt.therapist_id;
+           const roomConflict = Boolean(newAppt.room_id && a.room_id === newAppt.room_id && newAppt.type !== 'Online' && a.type !== 'Online');
+           return therapistConflict || roomConflict;
        });
 
-       // Também considerar bloqueios pessoais do terapeuta
-       const blockConflictsLocal = scheduleBlocks.filter(b => {
+       // Também considerar bloqueios pessoais do terapeuta (somente sessões clínicas)
+       const blockConflictsLocal = newAppt.is_room_rental ? [] : scheduleBlocks.filter(b => {
            if (b.therapist_id !== newAppt.therapist_id) return false;
            const bStart = new Date(b.start_time);
            const bEnd = new Date(b.end_time);
@@ -294,17 +354,16 @@ export default function AgendaManager() {
        });
        
        const freeSlots = allSlots.filter(slot => {
-           // Constrói o range do slot selecionado
            const slotStart = new Date(`${newAppt.date}T${slot}:00`);
-           const slotEnd = new Date(slotStart.getTime() + 60 * 60 * 1000); // 1 hora de duração
+           const slotEnd = new Date(slotStart.getTime() + durationHours * 60 * 60 * 1000);
            
-           // Bloqueia horários passados se o dia for hoje
-           const isToday = newAppt.date === new Date().toISOString().split('T')[0];
-           if (isToday && slotStart < new Date()) {
+           const nowLocal = new Date();
+           const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+           const isToday = newAppt.date === todayLocal;
+           if (isToday && slotStart < nowLocal) {
                return false;
            }
 
-           // Bloqueia se houver bloqueio pessoal do terapeuta
            const hasBlockOverlap = blockConflictsLocal.some(b => {
                const bStart = new Date(b.start_time);
                const bEnd = new Date(b.end_time);
@@ -312,12 +371,9 @@ export default function AgendaManager() {
            });
            if (hasBlockOverlap) return false;
 
-           // Verifica se algum agendamento do terapeuta entra em conflito com esse range
            const hasOverlap = conflicts.some(a => {
                const aStart = new Date(a.start_time);
                const aEnd = a.end_time ? new Date(a.end_time) : new Date(aStart.getTime() + 60 * 60 * 1000);
-               
-               // Lógica de overlap: Começa antes do slot acabar, e termina depois do slot começar
                return aStart < slotEnd && aEnd > slotStart;
            });
            
@@ -326,7 +382,7 @@ export default function AgendaManager() {
        
        setAvailableSlots(freeSlots);
     }
-  }, [newAppt.date, newAppt.therapist_id, appointments, wizardStep]);
+  }, [newAppt.date, newAppt.therapist_id, newAppt.room_id, newAppt.type, newAppt.is_room_rental, newAppt.rental_duration_hours, appointments, scheduleBlocks, wizardStep]);
 
   const handleCreatePatient = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,26 +412,150 @@ export default function AgendaManager() {
     }
   };
 
+  const fetchClinicAddress = async (): Promise<string> => {
+    try {
+      const { data: clinicProfileSett } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'clinic_profile')
+        .maybeSingle();
+      if (clinicProfileSett?.value?.address && clinicProfileSett.value.address.trim() !== '') {
+        return clinicProfileSett.value.address.trim();
+      }
+    } catch (err) {
+      console.error("Erro ao buscar endereço da clínica:", err);
+    }
+    return 'Av. Marginal Neblina, Neblina Shopping, 2º andar';
+  };
+
+  const getRoomNameById = (roomId?: string | null): string | null => {
+    if (!roomId) return null;
+    return rooms.find(r => r.id === roomId)?.name || null;
+  };
+
   const handleAddAppointment = async () => {
     try {
       setErrorMsg(null);
+      const tzo = -new Date().getTimezoneOffset();
+      const dif = tzo >= 0 ? '+' : '-';
+      const pad = (num: number) => (Math.floor(Math.abs(num)) < 10 ? '0' : '') + Math.floor(Math.abs(num));
+      const tzOffset = dif + pad(tzo / 60) + ':' + pad(tzo % 60);
+
+      // --- FLUXO 1: LOCAÇÃO DE SALA PARA TERCEIROS SEM CADASTRO PRÉVIO ---
+      if (newAppt.is_room_rental) {
+        if (!newAppt.room_id || !newAppt.renter_name.trim() || !newAppt.date || !newAppt.time) {
+          setErrorMsg('Informe a sala, data, horário e o nome completo do locatário.');
+          return;
+        }
+        setLoading(true);
+        const durationHours = Math.max(1, Number(newAppt.rental_duration_hours) || 1);
+        const startTime = `${newAppt.date}T${newAppt.time}:00${tzOffset}`;
+        const endDateObj = new Date(new Date(startTime).getTime() + durationHours * 60 * 60 * 1000);
+        const endTime = endDateObj.toISOString();
+
+        // Validação de conflito de sala
+        const { data: roomConflicts } = await supabase
+          .from('appointments')
+          .select('id')
+          .eq('room_id', newAppt.room_id)
+          .lt('start_time', endTime)
+          .gt('end_time', startTime)
+          .neq('status', 'cancelled')
+          .neq('type', 'Online');
+
+        if (roomConflicts && roomConflicts.length > 0) {
+          setErrorMsg('Conflito de sala! Esta sala já está reservada ou ocupada neste horário. Escolha outro horário ou sala.');
+          setLoading(false);
+          return;
+        }
+
+        const parsedValue = newAppt.rental_value ? parseFloat(String(newAppt.rental_value).replace(',', '.')) : null;
+        const { data: createdRental, error: rentalErr } = await supabase
+          .from('appointments')
+          .insert({
+            patient_id: null,
+            therapist_id: null,
+            room_id: newAppt.room_id,
+            start_time: startTime,
+            end_time: endTime,
+            type: 'Presencial',
+            session_category: 'locacao_sala',
+            session_number: null,
+            status: 'scheduled',
+            is_room_rental: true,
+            renter_name: newAppt.renter_name.trim(),
+            renter_phone: newAppt.renter_phone.trim() || null,
+            renter_document: newAppt.renter_document.trim() || null,
+            rental_value: parsedValue && !isNaN(parsedValue) ? parsedValue : null,
+            notes: newAppt.notes.trim() || null
+          })
+          .select('id')
+          .single();
+
+        if (rentalErr) throw rentalErr;
+
+        // Lançamento opcional no financeiro
+        if (newAppt.record_financial && parsedValue && !isNaN(parsedValue) && parsedValue > 0) {
+          try {
+            const roomName = getRoomNameById(newAppt.room_id) || 'Sala';
+            await supabase.from('payments').insert({
+              amount: parsedValue,
+              net_amount: parsedValue,
+              type: 'income',
+              status: 'paid',
+              category: 'Locação de Sala',
+              description: `Locação ${roomName} — ${newAppt.renter_name.trim()} (${new Date(startTime).toLocaleDateString('pt-BR')} ${newAppt.time})`,
+              payment_method: 'pix',
+              created_at: new Date().toISOString()
+            });
+          } catch (finErr) {
+            console.warn('Erro ao lançar locação no financeiro:', finErr);
+          }
+        }
+
+        // Alerta WhatsApp para o locatário com data, hora e local/sala
+        if (newAppt.renter_phone.trim()) {
+          try {
+            const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+            const clinicAddress = await fetchClinicAddress();
+            const roomName = getRoomNameById(newAppt.room_id);
+            const locationText = buildAppointmentLocationText('Presencial', clinicAddress, roomName);
+            const dataFormatada = new Date(startTime).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+            const endTimeStr = endDateObj.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+            const firstName = newAppt.renter_name.trim().split(' ')[0];
+
+            let msg = `Olá, *${firstName}*! 🔑\n\nSua locação de sala na *Clínica Tzion Terapias* está confirmada!\n\n`;
+            msg += `📅 *Data:* ${dataFormatada}\n`;
+            msg += `⏰ *Horário:* ${newAppt.time} às ${endTimeStr}\n`;
+            msg += `📍 *Local:* ${locationText}\n`;
+            if (parsedValue && !isNaN(parsedValue) && parsedValue > 0) {
+              msg += `💰 *Valor:* R$ ${parsedValue.toFixed(2).replace('.', ',')}\n`;
+            }
+            msg += `\nQualquer dúvida, estamos à disposição! 💙`;
+
+            await sendWhatsAppMessage(null, newAppt.renter_phone.trim(), msg, 'room_rental_created');
+          } catch (waErr) {
+            console.warn('Erro ao enviar confirmação de locação via WhatsApp:', waErr);
+          }
+        }
+
+        fetchData();
+        setWizardStep(5);
+        return;
+      }
+
+      // --- FLUXO 2: SESSÃO CLÍNICA NORMAL ---
       if (!newAppt.patient_id || !newAppt.therapist_id) {
         setErrorMsg('Por favor, selecione o paciente e o terapeuta.');
         return;
       }
       setLoading(true);
 
-      // Formatar com fuso horário local para o Supabase não interpretar como UTC
-      const tzo = -new Date().getTimezoneOffset();
-      const dif = tzo >= 0 ? '+' : '-';
-      const pad = (num: number) => (Math.floor(Math.abs(num)) < 10 ? '0' : '') + Math.floor(Math.abs(num));
-      const tzOffset = dif + pad(tzo / 60) + ':' + pad(tzo % 60);
-
       const startTime = `${newAppt.date}T${newAppt.time}:00${tzOffset}`;
       const endTime = new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString();
 
       // Validação de conflito de horário
-      const { data: conflicts, error: conflictError } = await supabase
+      const { data: conflicts } = await supabase
         .from('appointments')
         .select('id')
         .eq('therapist_id', newAppt.therapist_id)
@@ -405,14 +585,15 @@ export default function AgendaManager() {
       }
 
       // Validação de conflito de sala
-      if (newAppt.room_id) {
+      if (newAppt.room_id && newAppt.type !== 'Online') {
         const { data: roomConflicts } = await supabase
           .from('appointments')
           .select('id')
           .eq('room_id', newAppt.room_id)
           .lt('start_time', endTime)
           .gt('end_time', startTime)
-          .neq('status', 'cancelled');
+          .neq('status', 'cancelled')
+          .neq('type', 'Online');
 
         if (roomConflicts && roomConflicts.length > 0) {
           setErrorMsg('Conflito de sala! Esta sala já está ocupada por outro atendimento neste horário. Por favor, selecione outra sala ou altere o horário.');
@@ -421,23 +602,34 @@ export default function AgendaManager() {
         }
       }
 
+      const manualSessionNumber = newAppt.session_number && Number(newAppt.session_number) > 0 ? Number(newAppt.session_number) : null;
+
       const { data: createdAppt, error } = await supabase
         .from('appointments')
         .insert({
           patient_id: newAppt.patient_id,
           therapist_id: newAppt.therapist_id,
-          room_id: newAppt.room_id || null,
+          room_id: newAppt.type === 'Online' ? null : (newAppt.room_id || null),
           start_time: startTime,
           end_time: endTime,
           type: newAppt.type,
           service_id: newAppt.service_id || null,
           package_id: newAppt.use_package_id || null,
           session_category: (newAppt as any).session_category || 'sessao_avulsa',
-          session_number: (newAppt as any).session_number || null,
+          session_number: manualSessionNumber,
           status: 'scheduled'
         }).select('id').single();
 
       if (error) throw error;
+
+      // Promover paciente para 'Ativo' caso ainda conste como lead
+      try {
+        await supabase
+          .from('patients')
+          .update({ status: 'Ativo' })
+          .eq('id', newAppt.patient_id)
+          .or('status.ilike.lead,status.is.null');
+      } catch (_) {}
 
       // Abater do pacote, se selecionado
       if (newAppt.use_package_id) {
@@ -584,12 +776,14 @@ export default function AgendaManager() {
           await supabase.from('appointments').update(updateData).eq('id', createdAppt.id);
       }
 
-      // 4. Calcula o número da sessão no pacote (se houver)
-      let sessionInfoMsg = '';
+      // 4. Monta identificação da sessão / consulta e localização (com sala)
+      const roomName = getRoomNameById(newAppt.room_id);
+      const locationText = buildAppointmentLocationText(newAppt.type, localAddress, roomName, meetLink);
+      let sessionInfoMsg = `📌 *Atendimento:* ${formatSessionBadgeLabel(newAppt.session_category, manualSessionNumber)}`;
       if (newAppt.use_package_id) {
           const pkg = patientPackages.find(p => p.id === newAppt.use_package_id);
           if (pkg) {
-              const sessaoAtual = (pkg.used_sessions || 0) + 1; // já foi incrementado antes, então é o novo valor
+              const sessaoAtual = manualSessionNumber || ((pkg.used_sessions || 0) + 1);
               const totalSessoes = pkg.total_sessions || '?';
               const nomeServico = pkg.services?.name || pkg.patient_package_items?.[0]?.services?.name || '';
               sessionInfoMsg = nomeServico
@@ -598,7 +792,7 @@ export default function AgendaManager() {
           }
       }
 
-      // 5. Envia as mensagens no WhatsApp formatadas
+      // 5. Envia as mensagens no WhatsApp formatadas com Data, Hora e Local
       if (patientData && patientData.phone) {
           const firstName = patientData.name.split(' ')[0];
           let mensagem = `Olá, *${firstName}*! ✨\n\n`;
@@ -606,15 +800,18 @@ export default function AgendaManager() {
           if (sessionInfoMsg) mensagem += `${sessionInfoMsg}\n`;
           mensagem += `📅 *Data:* ${dataFormatada}\n`;
           mensagem += `⏰ *Horário:* ${newAppt.time}\n`;
-          mensagem += `📍 *Modalidade:* ${newAppt.type}\n\n`;
+          mensagem += `📍 *Modalidade:* ${newAppt.type}\n`;
+          if (newAppt.type !== 'Online') {
+              mensagem += `📍 *Local:* ${locationText}\n\n`;
+          } else {
+              mensagem += `\n`;
+          }
 
           if (meetLink && newAppt.type === 'Online') {
               mensagem += `💻 *Acesso à Sessão Online:*\n🔗 ${meetLink}\n\n`;
               mensagem += `Acesse o link com uns minutinhos de antecedência. Qualquer imprevisto, é só nos avisar!\n\n`;
           } else if (newAppt.type === 'Online') {
               mensagem += `💻 *Sessão Online:*\nO link seguro do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão. Fique de olho!\n\n`;
-          } else {
-              mensagem += `📍 *Local Presencial:*\n${localAddress}\n\n`;
           }
           mensagem += `Um abraço e te esperamos! 💙`;
           
@@ -626,8 +823,10 @@ export default function AgendaManager() {
           msgTerapeuta += `Você tem um novo agendamento marcado.\n\n`;
           msgTerapeuta += `👤 *Paciente:* ${patientData?.name || 'Não informado'}\n`;
           if (sessionInfoMsg) msgTerapeuta += `${sessionInfoMsg}\n`;
-          msgTerapeuta += `📅 *Quando:* ${dataFormatada} às ${newAppt.time}\n`;
-          msgTerapeuta += `📍 *Tipo:* ${newAppt.type}\n`;
+          msgTerapeuta += `📅 *Data:* ${dataFormatada}\n`;
+          msgTerapeuta += `⏰ *Horário:* ${newAppt.time}\n`;
+          msgTerapeuta += `📍 *Modalidade:* ${newAppt.type}\n`;
+          msgTerapeuta += `📍 *Local:* ${locationText}\n`;
           
           if (meetLink && newAppt.type === 'Online') {
               msgTerapeuta += `\n🔗 *Link do Meet da Sessão:*\n${meetLink}`;
@@ -677,26 +876,54 @@ export default function AgendaManager() {
             setLoading(false);
             return;
          }
+
+         if (newAppt.room_id && newAppt.type !== 'Online') {
+           const { data: roomConflicts } = await supabase
+             .from('appointments')
+             .select('id')
+             .eq('room_id', newAppt.room_id)
+             .lt('start_time', endTime)
+             .gt('end_time', startTime)
+             .neq('status', 'cancelled')
+             .neq('type', 'Online');
+           if (roomConflicts && roomConflicts.length > 0) {
+             setErrorMsg(`Conflito de sala no dia ${new Date(bd.date).toLocaleDateString('pt-BR')} às ${bd.time}. Selecione outra sala ou horário.`);
+             setLoading(false);
+             return;
+           }
+         }
       }
 
-      // If no conflicts, insert all
-      const appointmentsToInsert = newAppt.batch_dates.map(bd => {
+      // If no conflicts, insert all (incrementando número da sessão manualmente a partir do informado)
+      const startingSessionNum = newAppt.session_number && Number(newAppt.session_number) > 0 ? Number(newAppt.session_number) : 1;
+      const appointmentsToInsert = newAppt.batch_dates.map((bd, idx) => {
          const startTime = `${bd.date}T${bd.time}:00${tzOffset}`;
          const endTime = new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString();
          return {
             patient_id: newAppt.patient_id,
             therapist_id: newAppt.therapist_id,
+            room_id: newAppt.type === 'Online' ? null : (newAppt.room_id || null),
             start_time: startTime,
             end_time: endTime,
             type: newAppt.type,
+            package_id: newAppt.use_package_id || null,
             session_category: (newAppt as any).session_category || 'sessao_avulsa',
-            session_number: (newAppt as any).session_number || null,
+            session_number: startingSessionNum + idx,
             status: 'scheduled'
          };
       });
 
       const { error: insertError } = await supabase.from('appointments').insert(appointmentsToInsert);
       if (insertError) throw insertError;
+
+      // Promover paciente para 'Ativo' caso ainda conste como lead
+      try {
+        await supabase
+          .from('patients')
+          .update({ status: 'Ativo' })
+          .eq('id', newAppt.patient_id)
+          .or('status.ilike.lead,status.is.null');
+      } catch (_) {}
 
       // Update package
       if (newAppt.use_package_id) {
@@ -708,24 +935,41 @@ export default function AgendaManager() {
         }
       }
 
-      // Send WhatsApp message
+      const clinicAddress = await fetchClinicAddress();
+      const roomName = getRoomNameById(newAppt.room_id);
+      const locationText = buildAppointmentLocationText(newAppt.type, clinicAddress, roomName);
+      const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+
+      // Send WhatsApp message to patient and therapist with Date, Time & Location
       const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', newAppt.patient_id).single();
+      const { data: therapistData } = await supabase.from('therapists').select('phone, name').eq('id', newAppt.therapist_id).single();
+
       if (patientData && patientData.phone) {
          const firstName = patientData.name.split(' ')[0];
          let mensagem = `Olá, *${firstName}*! ✨\n\nAs ${newAppt.batch_dates.length} sessões do seu tratamento na *Clínica Tzion Terapias* foram agendadas com sucesso!\n\nConfira as datas marcadas:\n`;
          
          newAppt.batch_dates.forEach((bd, i) => {
-            mensagem += `📅 Sessão ${i + 1}: ${new Date(bd.date).toLocaleDateString('pt-BR')} às ${bd.time}\n`;
+            mensagem += `📅 Sessão ${startingSessionNum + i}: ${new Date(`${bd.date}T12:00:00`).toLocaleDateString('pt-BR')} às ${bd.time}\n`;
          });
          
          mensagem += `\n📍 *Modalidade:* ${newAppt.type}\n`;
+         mensagem += `📍 *Local:* ${locationText}\n`;
          if (newAppt.type === 'Online') {
-             mensagem += `💻 *Sessão Online:*\nOs links do Google Meet serão enviados antes de cada sessão.\n\n`;
+             mensagem += `\n💻 *Sessão Online:*\nOs links do Google Meet serão enviados antes de cada sessão.\n`;
          }
-         mensagem += `Qualquer dúvida ou necessidade de ajuste, estamos à disposição! 💙`;
+         mensagem += `\nQualquer dúvida ou necessidade de ajuste, estamos à disposição! 💙`;
          
-         const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
          await sendWhatsAppMessage(newAppt.patient_id, patientData.phone, mensagem, 'batch_scheduled');
+      }
+
+      if (therapistData && therapistData.phone) {
+         const firstNameT = therapistData.name.split(' ')[0];
+         let msgT = `Olá, *${firstNameT}*! 📅\n\nSérie de ${newAppt.batch_dates.length} sessões agendada com *${patientData?.name || 'Paciente'}*:\n`;
+         newAppt.batch_dates.forEach((bd, i) => {
+            msgT += `• Sessão ${startingSessionNum + i}: ${new Date(`${bd.date}T12:00:00`).toLocaleDateString('pt-BR')} às ${bd.time}\n`;
+         });
+         msgT += `\n📍 *Local:* ${locationText}`;
+         await sendWhatsAppMessage(null, therapistData.phone, msgT, 'batch_scheduled_therapist');
       }
 
       fetchData();
@@ -805,14 +1049,22 @@ export default function AgendaManager() {
     if (rescheduleData.date && reschedulingAppt) {
        const allSlots = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00'];
        
+       const targetRoomId = rescheduleData.room_id || reschedulingAppt.room_id;
+       const targetType = rescheduleData.type || reschedulingAppt.type;
        const conflicts = appointments.filter(a => {
-           if (a.therapist_id !== reschedulingAppt.therapist_id) return false;
            if (a.status === 'cancelled') return false;
            if (a.id === reschedulingAppt.id) return false; // Ignora o próprio agendamento
            
            const d = new Date(a.start_time);
            const localDate = `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
-           return localDate === rescheduleData.date;
+           if (localDate !== rescheduleData.date) return false;
+
+           if (reschedulingAppt.is_room_rental) {
+             return Boolean(targetRoomId && a.room_id === targetRoomId && a.type !== 'Online');
+           }
+           const therapistConflict = Boolean(reschedulingAppt.therapist_id && a.therapist_id === reschedulingAppt.therapist_id);
+           const roomConflict = Boolean(targetRoomId && targetType !== 'Online' && a.room_id === targetRoomId && a.type !== 'Online');
+           return therapistConflict || roomConflict;
        });
        
        const freeSlots = allSlots.filter(slot => {
@@ -820,8 +1072,10 @@ export default function AgendaManager() {
            const slotEnd = new Date(slotStart.getTime() + 60 * 60 * 1000);
            
            // Bloqueia horários passados se o dia for hoje
-           const isToday = rescheduleData.date === new Date().toISOString().split('T')[0];
-           if (isToday && slotStart < new Date()) {
+           const nowLocal = new Date();
+           const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+           const isToday = rescheduleData.date === todayLocal;
+           if (isToday && slotStart < nowLocal) {
                return false;
            }
            
@@ -836,7 +1090,7 @@ export default function AgendaManager() {
        
        setRescheduleSlots(freeSlots);
     }
-  }, [rescheduleData.date, reschedulingAppt, appointments]);
+  }, [rescheduleData.date, rescheduleData.room_id, rescheduleData.type, reschedulingAppt, appointments]);
 
   const handleCancelAppointment = (event: Appointment) => {
      setCancelConfirmationAppt(event);
@@ -858,62 +1112,59 @@ export default function AgendaManager() {
       if (error) throw error;
 
       // Busca contatos para enviar avisos
-      const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', event.patient_id).single();
-      const { data: therapistData } = await supabase.from('therapists').select('phone, name').eq('id', event.therapist_id).single();
+      const { data: patientData } = event.patient_id
+        ? await supabase.from('patients').select('phone, name').eq('id', event.patient_id).maybeSingle()
+        : { data: null };
+      const { data: therapistData } = event.therapist_id
+        ? await supabase.from('therapists').select('phone, name').eq('id', event.therapist_id).maybeSingle()
+        : { data: null };
       const dataFormatada = new Date(event.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
       const horaFormatada = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+      const clinicAddress = await fetchClinicAddress();
+      const roomName = event.room_name || getRoomNameById(event.room_id);
+      const locationText = buildAppointmentLocationText(event.type, clinicAddress, roomName, event.meet_link);
 
       // Dispara o Webhook do n8n para cancelar o evento no Google Calendar
-      try {
-         const { data: settings } = await supabase.from('settings').select('value').eq('key', 'integrations').maybeSingle();
-         const webhookUrl = settings?.value?.n8n_webhook_url;
-         if (webhookUrl) {
-            await fetch('/api/n8n-proxy', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                   webhookUrl,
-                   payload: {
-                      event: 'appointment_cancelled',
-                      appointment_id: event.id,
-                      google_event_id: (event as any).google_event_id || null,
-                      patient_name: event.patient_name,
-                      therapist_name: event.therapist_name
-                   }
-                })
-             });
-         }
-      } catch (e) {
-         console.warn('Erro ao notificar cancelamento ao n8n:', e);
+      if (!event.is_room_rental) {
+        try {
+           const { data: settings } = await supabase.from('settings').select('value').eq('key', 'integrations').maybeSingle();
+           const webhookUrl = settings?.value?.n8n_webhook_url;
+           if (webhookUrl) {
+              await fetch('/api/n8n-proxy', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                     webhookUrl,
+                     payload: {
+                        event: 'appointment_cancelled',
+                        appointment_id: event.id,
+                        google_event_id: (event as any).google_event_id || null,
+                        patient_name: event.patient_name,
+                        therapist_name: event.therapist_name
+                     }
+                  })
+               });
+           }
+        } catch (e) {
+           console.warn('Erro ao notificar cancelamento ao n8n:', e);
+        }
       }
 
-      // Envia notificações via WhatsApp
+      // Envia notificações via WhatsApp com Data, Hora e Local
       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
-      if (patientData && patientData.phone) {
+      if (event.is_room_rental && event.renter_phone) {
+         const firstName = (event.renter_name || event.patient_name || 'Cliente').split(' ')[0];
+         const msg = `Olá, *${firstName}*! ⚠️\n\nConfirmamos o cancelamento da sua locação de sala na *Clínica Tzion Terapias*.\n\n📅 *Data:* ${dataFormatada}\n⏰ *Horário:* ${horaFormatada}\n📍 *Local:* ${locationText}\n\nQualquer dúvida, estamos à disposição! 💙`;
+         await sendWhatsAppMessage(null, event.renter_phone, msg, 'room_rental_cancelled');
+      } else if (patientData && patientData.phone) {
          const firstName = patientData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
-
-         let msg = `Olá, *${firstName}*! 👋\n\nConfirmamos o cancelamento da sua sessão na *Clínica Tzion Terapias*.\n\n📅 *Data original:* ${dataFormatada} às ${horaFormatada}\n👤 *Terapeuta:* ${event.therapist_name}\n\nSe precisar reagendar, entre em contato conosco! 💙`;
+         const msg = `Olá, *${firstName}*! 👋\n\nConfirmamos o cancelamento da sua sessão na *Clínica Tzion Terapias*.\n\n📅 *Data:* ${dataFormatada}\n⏰ *Horário:* ${horaFormatada}\n📍 *Local:* ${locationText}\n👤 *Terapeuta:* ${event.therapist_name}\n\nSe precisar reagendar, entre em contato conosco! 💙`;
          await sendWhatsAppMessage(event.patient_id, patientData.phone, msg, 'appointment_cancelled');
       }
 
       if (therapistData && therapistData.phone) {
          const firstNameT = therapistData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
-
-         let msg = `Olá, *${firstNameT}*! ⚠️\n\nA sessão com o(a) paciente *${patientData?.name || event.patient_name}* agendada para ${dataFormatada} às ${horaFormatada} foi *cancelada/desmarcada*.`;
+         const msg = `Olá, *${firstNameT}*! ⚠️\n\nA sessão com o(a) paciente *${patientData?.name || event.patient_name}* foi *cancelada/desmarcada*.\n\n📅 *Data:* ${dataFormatada}\n⏰ *Horário:* ${horaFormatada}\n📍 *Local:* ${locationText}`;
          await sendWhatsAppMessage(null, therapistData.phone, msg, 'appointment_cancelled_therapist');
       }
 
@@ -972,9 +1223,10 @@ export default function AgendaManager() {
         date: initialDate,
         time: '',
         type: app.type || 'Presencial',
-         session_category: (app as any).session_category || 'sessao_avulsa',
-         session_number: (app as any).session_number || 1
-      } as any);
+        room_id: app.room_id || '',
+        session_category: app.session_category || 'sessao_avulsa',
+        session_number: app.session_number || 1
+     });
   };
 
   const handleRescheduleAppointment = async () => {
@@ -989,8 +1241,34 @@ export default function AgendaManager() {
       const tzOffset = dif + pad(tzo / 60) + ':' + pad(tzo % 60);
 
       const startTime = `${rescheduleData.date}T${rescheduleData.time}:00${tzOffset}`;
-      const endTime = new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString();
-      const finalType = (rescheduleData as any).type || reschedulingAppt.type || 'Presencial';
+      const durationMs = reschedulingAppt.end_time && reschedulingAppt.start_time
+        ? Math.max(60 * 60 * 1000, new Date(reschedulingAppt.end_time).getTime() - new Date(reschedulingAppt.start_time).getTime())
+        : 60 * 60 * 1000;
+      const endTime = new Date(new Date(startTime).getTime() + durationMs).toISOString();
+      const finalType = rescheduleData.type || reschedulingAppt.type || 'Presencial';
+      const finalRoomId = finalType === 'Online'
+        ? null
+        : (rescheduleData.room_id !== undefined ? (rescheduleData.room_id || null) : (reschedulingAppt.room_id || null));
+      const manualSessionNum = rescheduleData.session_number && Number(rescheduleData.session_number) > 0 ? Number(rescheduleData.session_number) : null;
+
+      if (finalRoomId && finalType !== 'Online') {
+        const { data: roomConflicts } = await supabase
+          .from('appointments')
+          .select('id')
+          .eq('room_id', finalRoomId)
+          .neq('id', reschedulingAppt.id)
+          .lt('start_time', endTime)
+          .gt('end_time', startTime)
+          .neq('status', 'cancelled')
+          .neq('type', 'Online');
+
+        if (roomConflicts && roomConflicts.length > 0) {
+          setToastMessage('Conflito de sala! Esta sala já está ocupada neste horário.');
+          setTimeout(() => setToastMessage(null), 4000);
+          setLoading(false);
+          return;
+        }
+      }
 
       const { error } = await supabase
         .from('appointments')
@@ -998,32 +1276,26 @@ export default function AgendaManager() {
           start_time: startTime,
           end_time: endTime,
           type: finalType,
+          room_id: finalRoomId,
           status: 'scheduled',
-          session_category: (rescheduleData as any).session_category || (reschedulingAppt as any).session_category || 'sessao_avulsa',
-          session_number: (rescheduleData as any).session_number || (reschedulingAppt as any).session_number || null
+          session_category: rescheduleData.session_category || reschedulingAppt.session_category || 'sessao_avulsa',
+          session_number: reschedulingAppt.is_room_rental ? null : manualSessionNum
         })
         .eq('id', reschedulingAppt.id);
 
       if (error) throw error;
 
-      // Buscar endereço no perfil da clínica para agendamento presencial
-      let localAddress = 'Nosso consultório está de portas abertas para te receber.';
-      try {
-          const { data: clinicProfileSett } = await supabase
-              .from('settings')
-              .select('value')
-              .eq('key', 'clinic_profile')
-              .maybeSingle();
-          if (clinicProfileSett?.value?.address && clinicProfileSett.value.address.trim() !== '') {
-              localAddress = clinicProfileSett.value.address.trim();
-          }
-      } catch (err) {
-          console.error("Erro ao buscar endereço da clínica:", err);
-      }
+      const clinicAddress = await fetchClinicAddress();
+      const roomName = getRoomNameById(finalRoomId);
+      const locationText = buildAppointmentLocationText(finalType, clinicAddress, roomName, reschedulingAppt.meet_link);
 
       // Busca contatos para enviar avisos
-      const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', reschedulingAppt.patient_id).single();
-      const { data: therapistData } = await supabase.from('therapists').select('phone, name').eq('id', reschedulingAppt.therapist_id).single();
+      const { data: patientData } = reschedulingAppt.patient_id
+        ? await supabase.from('patients').select('phone, name').eq('id', reschedulingAppt.patient_id).maybeSingle()
+        : { data: null };
+      const { data: therapistData } = reschedulingAppt.therapist_id
+        ? await supabase.from('therapists').select('phone, name').eq('id', reschedulingAppt.therapist_id).maybeSingle()
+        : { data: null };
       const dataFormatada = new Date(startTime).toLocaleDateString('pt-BR');
       const newTime = rescheduleData.time;
 
@@ -1056,27 +1328,23 @@ export default function AgendaManager() {
          console.warn('Erro ao notificar reagendamento ao n8n:', e);
       }
 
-      // Envia notificações via WhatsApp
+      // Envia notificações via WhatsApp com Data, Hora e Local
       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
-      if (patientData && patientData.phone) {
-         const firstName = patientData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
+      const sessionTypeName = formatSessionBadgeLabel(
+        rescheduleData.session_category || reschedulingAppt.session_category,
+        manualSessionNum,
+        reschedulingAppt.is_room_rental
+      );
 
-         let msg = `Olá, *${firstName}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n📍 *Atendimento:* ${sessionTypeName}\n\n`;
-         if (finalType === 'Online') {
-            if (reschedulingAppt.meet_link) {
-               msg += `💻 *Acesso à Sessão Online:*\n🔗 ${reschedulingAppt.meet_link}\n\n`;
-            } else {
-               msg += `💻 *Sessão Online:*\nO link seguro do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão. Fique de olho!\n\n`;
-            }
-         } else {
-            msg += `📍 *Local Presencial:*\n${localAddress}\n\n`;
+      if (reschedulingAppt.is_room_rental && reschedulingAppt.renter_phone) {
+         const firstName = (reschedulingAppt.renter_name || reschedulingAppt.patient_name || 'Cliente').split(' ')[0];
+         const msg = `Olá, *${firstName}*! 🔄\n\nSua locação de sala na *Clínica Tzion Terapias* foi reagendada!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Local:* ${locationText}\n\nQualquer dúvida, estamos à disposição! 💙`;
+         await sendWhatsAppMessage(null, reschedulingAppt.renter_phone, msg, 'room_rental_rescheduled');
+      } else if (patientData && patientData.phone) {
+         const firstName = patientData.name.split(' ')[0];
+         let msg = `Olá, *${firstName}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n🏷️ *Atendimento:* ${sessionTypeName}\n📍 *Local:* ${locationText}\n\n`;
+         if (finalType === 'Online' && !reschedulingAppt.meet_link) {
+            msg += `💻 *Sessão Online:*\nO link seguro do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão.\n\n`;
          }
          msg += `Um abraço e te esperamos! 💙`;
          await sendWhatsAppMessage(reschedulingAppt.patient_id, patientData.phone, msg, 'appointment_rescheduled');
@@ -1084,15 +1352,7 @@ export default function AgendaManager() {
 
       if (therapistData && therapistData.phone) {
          const firstNameT = therapistData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
-
-         let msg = `Olá, *${firstNameT}*! 🔄\n\nA sessão do paciente *${patientData?.name || reschedulingAppt.patient_name}* foi reagendada.\n\n📅 *Novo horário:* ${dataFormatada} às ${newTime}\n📍 *Modalidade:* ${finalType}\n`;
+         let msg = `Olá, *${firstNameT}*! 🔄\n\nA sessão do paciente *${patientData?.name || reschedulingAppt.patient_name}* foi reagendada.\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n📍 *Local:* ${locationText}\n`;
          if (finalType === 'Online' && reschedulingAppt.meet_link) {
             msg += `\n🔗 *Link do Meet da Sessão:*\n${reschedulingAppt.meet_link}`;
          }
@@ -1117,6 +1377,10 @@ export default function AgendaManager() {
   // Retorna a label da sessão do paciente com aquele terapeuta (ex: "3ª Sessão")
   // Conta todos os agendamentos do mesmo paciente com o mesmo terapeuta na janela carregada
   const getSessionLabel = (appt: Appointment): string | null => {
+    if (appt.is_room_rental) return '🔑 Locação de Sala';
+    if (appt.session_category || appt.session_number) {
+      return formatSessionBadgeLabel(appt.session_category, appt.session_number, appt.is_room_rental);
+    }
     if (!appt.patient_id || !appt.therapist_id) return null;
     const history = appointments
       .filter(a =>
@@ -1127,54 +1391,50 @@ export default function AgendaManager() {
       .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
     const idx = history.findIndex(a => a.id === appt.id);
     if (idx === -1) return null;
-    const num = idx + 1;
-    return `${num}ª Sessão`;
+    return `${idx + 1}ª Sessão`;
   };
 
   const handleSendReminder = async (event: Appointment) => {
     try {
+       const clinicAddress = await fetchClinicAddress();
+       const roomName = event.room_name || getRoomNameById(event.room_id);
+       const locationText = buildAppointmentLocationText(event.type, clinicAddress, roomName, event.meet_link);
+       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+       const dataFormatada = new Date(event.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+       const horaFormatada = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+
+       if (event.is_room_rental) {
+         if (!event.renter_phone) {
+           alert('Locatário não possui telefone cadastrado.');
+           return;
+         }
+         const firstName = (event.renter_name || event.patient_name || 'Cliente').split(' ')[0];
+         const msg = `Olá, *${firstName}*! 🔑\n\nLembrete da sua locação de sala na *Clínica Tzion Terapias*:\n\n📅 *Data:* ${dataFormatada}\n⏰ *Horário:* ${horaFormatada}\n📍 *Local:* ${locationText}\n\nTe esperamos! 💙`;
+         await sendWhatsAppMessage(null, event.renter_phone, msg, 'room_rental_reminder');
+         setToastMessage('Lembrete de locação enviado via WhatsApp!');
+         setTimeout(() => setToastMessage(null), 3500);
+         return;
+       }
+
        const { data: patientData } = await supabase.from('patients').select('phone').eq('id', event.patient_id).single();
        if (!patientData?.phone) {
            alert('Paciente não possui telefone cadastrado.');
            return;
        }
 
-        // Buscar endereço no perfil da clínica para agendamento presencial
-        let localAddress = 'Nosso consultório está prontinho para te receber.';
-        try {
-            const { data: clinicProfileSett } = await supabase
-                .from('settings')
-                .select('value')
-                .eq('key', 'clinic_profile')
-                .maybeSingle();
-            if (clinicProfileSett?.value?.address && clinicProfileSett.value.address.trim() !== '') {
-                localAddress = clinicProfileSett.value.address.trim();
-            }
-        } catch (err) {
-            console.error("Erro ao buscar endereço da clínica:", err);
-        }
-
-       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
-       const dataFormatada = new Date(event.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-       const horaFormatada = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
-
        const sessionLabel = getSessionLabel(event);
        const firstName = event.patient_name.split(' ')[0];
-       let mensagem = `Olá, *${firstName}*! ✨\n\nPassando aqui para lembrar da sua sessão na *Clínica Tzion Terapias* marcada para hoje!\n\n`;
+       let mensagem = `Olá, *${firstName}*! ✨\n\nPassando aqui para lembrar da sua sessão na *Clínica Tzion Terapias*!\n\n`;
        if (sessionLabel) {
-           mensagem += `📌 *Sessão:* ${sessionLabel}\n`;
+           mensagem += `📌 *Atendimento:* ${sessionLabel}\n`;
        }
+       mensagem += `📅 *Data:* ${dataFormatada}\n`;
        mensagem += `⏰ *Horário:* ${horaFormatada}\n`;
-       mensagem += `📍 *Modalidade:* ${event.type}\n\n`;
+       mensagem += `📍 *Modalidade:* ${event.type}\n`;
+       mensagem += `📍 *Local:* ${locationText}\n\n`;
 
-       if (event.type === 'Online') {
-           if (event.meet_link) {
-               mensagem += `💻 *Link de Acesso à Sessão:*\n🔗 ${event.meet_link}\n\n`;
-           } else {
-               mensagem += `💻 *Sessão Online:*\nO link do Google Meet será gerado e enviado logo antes da sessão iniciar. Fique de olho!\n\n`;
-           }
-       } else {
-           mensagem += `📍 *Local Presencial:*\n${localAddress}\n\n`;
+       if (event.type === 'Online' && !event.meet_link) {
+           mensagem += `💻 *Sessão Online:*\nO link do Google Meet será gerado e enviado logo antes da sessão iniciar. Fique de olho!\n\n`;
        }
        mensagem += `Um abraço e até mais tarde! 💙`;
        
@@ -1196,26 +1456,32 @@ export default function AgendaManager() {
          
          if (error) throw error;
          
-         // Notificar o terapeuta via WhatsApp
-         try {
-             const { data: therapistData } = await supabase
-                 .from('therapists')
-                 .select('name, phone')
-                 .eq('id', event.therapist_id)
-                 .maybeSingle();
+         // Notificar o terapeuta via WhatsApp com Data, Hora e Local/Sala
+         if (!event.is_room_rental && event.therapist_id) {
+           try {
+               const { data: therapistData } = await supabase
+                   .from('therapists')
+                   .select('name, phone')
+                   .eq('id', event.therapist_id)
+                   .maybeSingle();
 
-             if (therapistData && therapistData.phone) {
-                 const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
-                 const time = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
-                 const msg = `Olá, *${therapistData.name.split(' ')[0]}*! 🔔\n\nSeu paciente *${event.patient_name}* acabou de realizar o check-in na recepção para a sessão das ${time}. Ele(a) já está te aguardando!`;
-                 await sendWhatsAppMessage(null, therapistData.phone, msg, 'patient_arrived_therapist');
-             }
-         } catch (notifyError) {
-             console.error('Erro ao enviar notificação de check-in para o terapeuta:', notifyError);
+               if (therapistData && therapistData.phone) {
+                   const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+                   const dataFmt = new Date(event.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+                   const time = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+                   const clinicAddress = await fetchClinicAddress();
+                   const roomName = event.room_name || getRoomNameById(event.room_id);
+                   const locationText = buildAppointmentLocationText(event.type, clinicAddress, roomName, event.meet_link);
+                   const msg = `Olá, *${therapistData.name.split(' ')[0]}*! 🔔\n\nSeu paciente *${event.patient_name}* acabou de realizar o check-in na recepção!\n\n📅 *Data:* ${dataFmt}\n⏰ *Horário:* ${time}\n📍 *Local:* ${locationText}\n\nEle(a) já está te aguardando!`;
+                   await sendWhatsAppMessage(null, therapistData.phone, msg, 'patient_arrived_therapist');
+               }
+           } catch (notifyError) {
+               console.error('Erro ao enviar notificação de check-in para o terapeuta:', notifyError);
+           }
          }
          
          playCheckinChime();
-         setToastMessage('Check-in realizado! Terapeuta notificado.');
+         setToastMessage(event.is_room_rental ? 'Check-in da locação registrado!' : 'Check-in realizado! Terapeuta notificado.');
          setTimeout(() => setToastMessage(null), 3500);
          fetchData(); 
      } catch(e: any) {
@@ -1349,8 +1615,18 @@ export default function AgendaManager() {
                   )}
                   <div className="mt-2 space-y-1">
                     {dayAppts.slice(0, 2).map((appt, idx) => (
-                      <div key={idx} className="px-2 py-1 bg-indigo-50 border border-indigo-100 text-indigo-700 rounded text-[9px] font-bold truncate">
-                        {new Date(appt.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} - {appt.patient_name}
+                      <div key={idx} className={cn(
+                        "px-2 py-1 rounded text-[9px] font-bold truncate border flex items-center gap-1",
+                        appt.is_room_rental
+                          ? "bg-amber-50 border-amber-200 text-amber-800"
+                          : "bg-indigo-50 border-indigo-100 text-indigo-700"
+                      )}>
+                        {appt.room_name && (
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: appt.room_color || '#6366f1' }} title={appt.room_name} />
+                        )}
+                        <span className="truncate">
+                          {new Date(appt.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} - {appt.patient_name}{appt.room_name ? ` (${appt.room_name})` : ''}
+                        </span>
                       </div>
                     ))}
                     {dayAppts.length > 2 && <div className="text-[8px] text-slate-400 font-bold px-1">+{dayAppts.length - 2} mais</div>}
@@ -1419,20 +1695,45 @@ export default function AgendaManager() {
                     <div 
                       key={appt.id} 
                       onClick={() => setSelectedDateAppointments({ date: date, appts: dayAppts })}
-                      className="p-2 sm:p-3 bg-indigo-50 rounded-xl border border-indigo-100 flex flex-col gap-1.5 hover:border-indigo-300 transition-colors cursor-pointer min-w-0"
+                      className={cn(
+                        "p-2 sm:p-3 rounded-xl border flex flex-col gap-1.5 transition-colors cursor-pointer min-w-0",
+                        appt.is_room_rental
+                          ? "bg-amber-50/80 border-amber-200 hover:border-amber-400"
+                          : "bg-indigo-50 border-indigo-100 hover:border-indigo-300"
+                      )}
                     >
                      <div className="flex flex-wrap items-center justify-between gap-1">
-                       <span className="text-indigo-700 font-black text-[10px] sm:text-xs shrink-0">{new Date(appt.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span>
-                       <span className="text-[8px] sm:text-[9px] font-bold uppercase tracking-widest text-indigo-400 shrink-0">{appt.type}</span>
+                       <span className={cn("font-black text-[10px] sm:text-xs shrink-0", appt.is_room_rental ? "text-amber-800" : "text-indigo-700")}>
+                         {new Date(appt.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                       </span>
+                       <span className={cn("text-[8px] sm:text-[9px] font-bold uppercase tracking-widest shrink-0", appt.is_room_rental ? "text-amber-600" : "text-indigo-400")}>
+                         {appt.is_room_rental ? 'Locação' : appt.type}
+                       </span>
                      </div>
                      <h4 className="font-bold text-slate-900 text-xs sm:text-sm leading-tight truncate">{appt.patient_name}</h4>
-                     <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">Com {appt.therapist_name}</p>
-                     {sessionLbl && (
-                       <div className="flex items-center gap-1 mt-0.5">
-                         <span className="w-2 h-2 rounded-full bg-indigo-500 shrink-0" />
-                         <span className="text-[9px] sm:text-[10px] text-indigo-600 font-bold truncate">{sessionLbl}</span>
-                       </div>
-                     )}
+                     <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">
+                       {appt.is_room_rental ? 'Terceiro (Sem cadastro)' : `Com ${appt.therapist_name}`}
+                     </p>
+                     <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                       {appt.room_name && (
+                         <span
+                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-black border bg-white/90 truncate max-w-full"
+                           style={{ borderColor: (appt.room_color || '#6366f1') + '55', color: appt.room_color || '#4f46e5' }}
+                           title={`Sala: ${appt.room_name}`}
+                         >
+                           <DoorOpen className="w-2.5 h-2.5 shrink-0" />
+                           <span className="truncate">{appt.room_name}</span>
+                         </span>
+                       )}
+                       {sessionLbl && (
+                         <span className={cn(
+                           "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold truncate max-w-full",
+                           appt.is_room_rental ? "bg-amber-100 text-amber-800" : "bg-indigo-100/80 text-indigo-700"
+                         )}>
+                           <span className="truncate">{sessionLbl}</span>
+                         </span>
+                       )}
+                     </div>
                      {appt.notes && (
                        <div className="mt-0.5 flex items-start gap-1 p-1 bg-amber-100/50 rounded text-[9px] text-amber-700 font-bold border border-amber-200" title={appt.notes}>
                          <MessageCircle className="w-2.5 h-2.5 shrink-0 mt-0.5" />
@@ -1473,7 +1774,13 @@ export default function AgendaManager() {
             <button onClick={() => setViewMode('month')} className={cn("px-3 py-1.5 sm:px-4 sm:py-1.5 text-xs sm:text-sm font-bold rounded-lg transition-all", viewMode === 'month' ? "bg-white shadow-sm text-indigo-600" : "text-slate-500 hover:text-slate-700")}>Mês</button>
           </div>
           <button 
-            onClick={handleOpenWizard}
+            onClick={() => handleOpenWizard(true)}
+            className="px-4 py-2 sm:px-5 sm:py-2.5 bg-amber-500 text-white rounded-xl text-xs sm:text-sm font-bold hover:bg-amber-600 shadow-lg shadow-amber-100 transition-all active:scale-95 text-center flex items-center justify-center gap-1.5"
+          >
+            <DoorOpen className="w-4 h-4" /> Locar Sala
+          </button>
+          <button 
+            onClick={() => handleOpenWizard(false)}
             className="px-4 py-2 sm:px-6 sm:py-2.5 bg-indigo-600 text-white rounded-xl text-xs sm:text-sm font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all active:scale-95 text-center flex-1 sm:flex-initial"
           >
             + Novo Agendamento
@@ -1549,13 +1856,29 @@ export default function AgendaManager() {
                           {event.patient_name}
                         </h4>
                         {todaySessionLbl && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-100 text-indigo-700 rounded-full text-[11px] font-black whitespace-nowrap shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                          <span className={cn(
+                            "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black whitespace-nowrap shrink-0",
+                            event.is_room_rental ? "bg-amber-100 text-amber-800" : "bg-indigo-100 text-indigo-700"
+                          )}>
+                            <span className={cn("w-1.5 h-1.5 rounded-full", event.is_room_rental ? "bg-amber-500" : "bg-indigo-500")} />
                             {todaySessionLbl}
                           </span>
                         )}
+                        {event.room_name && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black whitespace-nowrap shrink-0 bg-white border shadow-xs"
+                            style={{ borderColor: (event.room_color || '#6366f1') + '66', color: event.room_color || '#4f46e5' }}
+                          >
+                            <DoorOpen className="w-3 h-3 shrink-0" />
+                            {event.room_name}
+                          </span>
+                        )}
                       </div>
-                      <p className="text-xs text-slate-400 font-medium mt-0.5">Com {event.therapist_name}</p>
+                      <p className="text-xs text-slate-400 font-medium mt-0.5">
+                        {event.is_room_rental
+                          ? `Terceiro${event.renter_phone ? ` • ${event.renter_phone}` : ''}${event.rental_value ? ` • R$ ${Number(event.rental_value).toFixed(2).replace('.', ',')}` : ''}`
+                          : `Com ${event.therapist_name}`}
+                      </p>
                       {event.notes && (
                         <div className="mt-1.5 flex items-start gap-1.5 p-2 bg-amber-50 rounded-xl text-[11px] text-amber-700 font-bold border border-amber-200 max-w-sm">
                           <MessageCircle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
@@ -1584,13 +1907,15 @@ export default function AgendaManager() {
                         {event.type === 'Online' ? <Video className="w-3 h-3" /> : <MapPin className="w-3 h-3" />}
                         {event.type}
                       </div>
-                      <button
-                        onClick={() => setNotesPatient({ id: event.patient_id, name: event.patient_name })}
-                        title="Anotações do Paciente"
-                        className="p-1.5 hover:bg-amber-100 hover:text-amber-700 rounded-lg transition-colors text-slate-300"
-                      >
-                        <StickyNote className="w-4 h-4" />
-                      </button>
+                      {event.patient_id && (
+                        <button
+                          onClick={() => setNotesPatient({ id: event.patient_id!, name: event.patient_name })}
+                          title="Anotações do Paciente"
+                          className="p-1.5 hover:bg-amber-100 hover:text-amber-700 rounded-lg transition-colors text-slate-300"
+                        >
+                          <StickyNote className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         onClick={() => handleSendReminder(event)}
                         title="Enviar Lembrete WhatsApp"
@@ -1666,11 +1991,15 @@ export default function AgendaManager() {
           <div className="bg-white rounded-[2.5rem] w-full max-w-2xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[90vh] min-h-[500px]">
             <div className="p-8 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
               <div>
-                 <h3 className="text-2xl font-black text-slate-900 tracking-tight">Agendar Sessão</h3>
+                 <h3 className="text-2xl font-black text-slate-900 tracking-tight">
+                   {newAppt.is_room_rental ? 'Locar Sala para Terceiros' : 'Agendar Sessão / Consulta'}
+                 </h3>
                  <div className="flex items-center gap-2 mt-2">
                     <span className={`w-2 h-2 rounded-full ${wizardStep >= 1 ? 'bg-indigo-600' : 'bg-slate-200'}`}></span>
                     <span className={`w-2 h-2 rounded-full ${wizardStep >= 2 ? 'bg-indigo-600' : 'bg-slate-200'}`}></span>
-                    <span className={`w-2 h-2 rounded-full ${wizardStep >= 3 ? 'bg-indigo-600' : 'bg-slate-200'}`}></span>
+                    {!newAppt.is_room_rental && (
+                      <span className={`w-2 h-2 rounded-full ${wizardStep >= 3 ? 'bg-indigo-600' : 'bg-slate-200'}`}></span>
+                    )}
                  </div>
               </div>
               <button onClick={() => setShowModal(false)} className="p-2 hover:bg-white rounded-full transition-colors text-slate-400 border border-transparent hover:border-slate-200">
@@ -1688,93 +2017,279 @@ export default function AgendaManager() {
 
                {wizardStep === 1 && (
                   <div className="space-y-8 animate-in slide-in-from-right-4 duration-300">
-                     <div className="space-y-4">
-                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Modalidade do Atendimento</label>
-                        <div className="grid grid-cols-2 gap-4">
-                           <button 
-                              onClick={() => setNewAppt({...newAppt, type: 'Presencial'})}
-                              className={cn(
-                              "p-6 rounded-[2rem] font-bold flex flex-col items-center justify-center gap-3 border-2 transition-all",
-                              newAppt.type === 'Presencial' ? "bg-indigo-50 border-indigo-500 text-indigo-700" : "bg-white border-slate-100 hover:border-slate-300 text-slate-400 hover:text-slate-600 hover:bg-slate-50"
-                              )}
-                           >
-                              <MapPin className="w-8 h-8" /> 
-                              <span>Presencial</span>
-                           </button>
-                           <button 
-                              onClick={() => setNewAppt({...newAppt, type: 'Online'})}
-                              className={cn(
-                              "p-6 rounded-[2rem] font-bold flex flex-col items-center justify-center gap-3 border-2 transition-all",
-                              newAppt.type === 'Online' ? "bg-blue-50 border-blue-500 text-blue-700" : "bg-white border-slate-100 hover:border-slate-300 text-slate-400 hover:text-slate-600 hover:bg-slate-50"
-                              )}
-                           >
-                              <Video className="w-8 h-8" /> 
-                              <span>Online (Meet)</span>
-                           </button>
-                        </div>
+                     {/* Alternador Sessão Clínica vs Locação de Sala para Terceiros */}
+                     <div className="p-1.5 bg-slate-100 rounded-2xl grid grid-cols-2 gap-1.5">
+                       <button
+                         type="button"
+                         onClick={() => setNewAppt({ ...newAppt, is_room_rental: false, session_category: 'sessao_avulsa' })}
+                         className={cn(
+                           "py-3 px-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer",
+                           !newAppt.is_room_rental ? "bg-white text-indigo-700 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                         )}
+                       >
+                         <CalendarIcon className="w-4 h-4" /> Sessão / Consulta
+                       </button>
+                       <button
+                         type="button"
+                         onClick={() => setNewAppt({ ...newAppt, is_room_rental: true, type: 'Presencial', session_category: 'locacao_sala' })}
+                         className={cn(
+                           "py-3 px-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer",
+                           newAppt.is_room_rental ? "bg-amber-500 text-white shadow-sm" : "text-slate-500 hover:text-slate-700"
+                         )}
+                       >
+                         <DoorOpen className="w-4 h-4" /> Locar Sala (Terceiros)
+                       </button>
                      </div>
-                     {/* Categoria da Sessão */}
-                     <div className="space-y-4">
-                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Tipo de Sessão</label>
-                        <div className="grid grid-cols-2 gap-3">
-                          {[
-                            { value: 'consulta_inicial', label: '🌟 Consulta Inicial' },
-                            { value: 'sessao_avulsa', label: '🎯 Sessão Avulsa' },
-                            { value: 'sessao_pacote', label: '📦 Sessão de Pacote' },
-                            { value: 'retorno', label: '🔄 Retorno' },
-                          ].map(({ value, label }) => (
-                            <button
-                              key={value}
-                              type="button"
-                              onClick={() => setNewAppt({ ...newAppt, session_category: value } as any)}
-                              className={cn(
-                                "px-3 py-2 rounded-xl text-xs font-semibold border transition-all",
-                                (newAppt as any).session_category === value
-                                  ? 'bg-indigo-600 text-white border-indigo-600'
-                                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-indigo-300'
-                              )}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-                        {(newAppt as any).session_category === 'sessao_pacote' && (
-                          <input
-                            type="number"
-                            min={1}
-                            placeholder="Número da sessão (ex: 3)"
-                            value={(newAppt as any).session_number || 1}
-                            onChange={(e) => setNewAppt({...newAppt, session_number: parseInt(e.target.value)} as any)}
-                            className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium text-slate-700 focus:ring-2 focus:ring-indigo-500 outline-none mt-2"
-                          />
-                        )}
-                     </div>
-                     <div className="space-y-4">
-                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Terapeuta</label>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                           {therapists.map(t => (
-                              <button 
-                                 key={t.id}
-                                 onClick={() => setNewAppt({...newAppt, therapist_id: t.id, room_id: (t as any).room_id || ''})}
+
+                     {newAppt.is_room_rental ? (
+                       <div className="space-y-6">
+                         <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 font-medium">
+                           Reserve uma sala para profissionais externos ou terceiros <strong>sem necessidade de cadastro prévio</strong> no sistema. O horário ficará bloqueado na sala para evitar conflitos.
+                         </div>
+
+                         {/* Seleção de Sala */}
+                         <div className="space-y-3">
+                           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sala para Locação *</label>
+                           {rooms.length > 0 ? (
+                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                               {rooms.map(r => (
+                                 <button
+                                   key={r.id}
+                                   type="button"
+                                   onClick={() => setNewAppt({ ...newAppt, room_id: r.id })}
+                                   className={cn(
+                                     "p-4 rounded-2xl border-2 text-left flex items-center gap-3 transition-all cursor-pointer",
+                                     newAppt.room_id === r.id ? "border-amber-500 bg-amber-50/70" : "border-slate-100 bg-white hover:border-slate-200"
+                                   )}
+                                 >
+                                   <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: (r.color || '#f59e0b') + '22', border: `2px solid ${r.color || '#f59e0b'}` }}>
+                                     <DoorOpen className="w-4 h-4" style={{ color: r.color || '#d97706' }} />
+                                   </div>
+                                   <span className="font-bold text-sm text-slate-800">{r.name}</span>
+                                 </button>
+                               ))}
+                             </div>
+                           ) : (
+                             <p className="text-xs text-rose-500 font-bold">Nenhuma sala ativa cadastrada. Cadastre salas em Configurações &gt; Salas de Atendimento.</p>
+                           )}
+                         </div>
+
+                         {/* Dados do Locatário (Sem Cadastro Prévio) */}
+                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                           <div className="space-y-1.5 sm:col-span-2">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Nome Completo do Locatário / Terceiro *</label>
+                             <input
+                               type="text"
+                               value={newAppt.renter_name}
+                               onChange={(e) => setNewAppt({ ...newAppt, renter_name: e.target.value })}
+                               placeholder="Ex: Dra. Maria Silva"
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold text-slate-800 outline-none focus:bg-white focus:border-amber-500"
+                             />
+                           </div>
+                           <div className="space-y-1.5">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Telefone / WhatsApp (para alertas)</label>
+                             <input
+                               type="tel"
+                               value={newAppt.renter_phone}
+                               onChange={(e) => setNewAppt({ ...newAppt, renter_phone: e.target.value })}
+                               placeholder="(63) 99999-9999"
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold text-slate-800 outline-none focus:bg-white focus:border-amber-500"
+                             />
+                           </div>
+                           <div className="space-y-1.5">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">CPF / Registro (opcional)</label>
+                             <input
+                               type="text"
+                               value={newAppt.renter_document}
+                               onChange={(e) => setNewAppt({ ...newAppt, renter_document: e.target.value })}
+                               placeholder="Opcional"
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-medium text-slate-800 outline-none focus:bg-white focus:border-amber-500"
+                             />
+                           </div>
+                           <div className="space-y-1.5">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Duração (horas)</label>
+                             <select
+                               value={newAppt.rental_duration_hours}
+                               onChange={(e) => setNewAppt({ ...newAppt, rental_duration_hours: parseInt(e.target.value) || 1 })}
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold text-slate-800 outline-none focus:bg-white focus:border-amber-500 cursor-pointer"
+                             >
+                               {[1, 2, 3, 4, 6, 8].map(h => (
+                                 <option key={h} value={h}>{h} {h === 1 ? 'hora' : 'horas'}</option>
+                               ))}
+                             </select>
+                           </div>
+                           <div className="space-y-1.5">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Valor da Locação R$ (opcional)</label>
+                             <input
+                               type="text"
+                               value={newAppt.rental_value}
+                               onChange={(e) => setNewAppt({ ...newAppt, rental_value: e.target.value })}
+                               placeholder="Ex: 80,00"
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold text-slate-800 outline-none focus:bg-white focus:border-amber-500"
+                             />
+                           </div>
+                           {newAppt.rental_value && parseFloat(String(newAppt.rental_value).replace(',', '.')) > 0 && (
+                             <label className="sm:col-span-2 flex items-center gap-2.5 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl cursor-pointer">
+                               <input
+                                 type="checkbox"
+                                 checked={newAppt.record_financial}
+                                 onChange={(e) => setNewAppt({ ...newAppt, record_financial: e.target.checked })}
+                                 className="w-4 h-4 rounded text-emerald-600"
+                               />
+                               <span className="text-xs font-bold text-emerald-800">Lançar receita de locação automaticamente no Financeiro (Pago)</span>
+                             </label>
+                           )}
+                           <div className="space-y-1.5 sm:col-span-2">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Observações (opcional)</label>
+                             <input
+                               type="text"
+                               value={newAppt.notes}
+                               onChange={(e) => setNewAppt({ ...newAppt, notes: e.target.value })}
+                               placeholder="Ex: Atendimento particular de psicologia..."
+                               className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-medium text-slate-800 outline-none focus:bg-white focus:border-amber-500"
+                             />
+                           </div>
+                         </div>
+                       </div>
+                     ) : (
+                       <>
+                         <div className="space-y-4">
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Modalidade do Atendimento</label>
+                            <div className="grid grid-cols-2 gap-4">
+                               <button 
+                                  type="button"
+                                  onClick={() => setNewAppt({...newAppt, type: 'Presencial'})}
+                                  className={cn(
+                                  "p-6 rounded-[2rem] font-bold flex flex-col items-center justify-center gap-3 border-2 transition-all",
+                                  newAppt.type === 'Presencial' ? "bg-indigo-50 border-indigo-500 text-indigo-700" : "bg-white border-slate-100 hover:border-slate-300 text-slate-400 hover:text-slate-600 hover:bg-slate-50"
+                                  )}
+                               >
+                                  <MapPin className="w-8 h-8" /> 
+                                  <span>Presencial</span>
+                               </button>
+                               <button 
+                                  type="button"
+                                  onClick={() => setNewAppt({...newAppt, type: 'Online'})}
+                                  className={cn(
+                                  "p-6 rounded-[2rem] font-bold flex flex-col items-center justify-center gap-3 border-2 transition-all",
+                                  newAppt.type === 'Online' ? "bg-blue-50 border-blue-500 text-blue-700" : "bg-white border-slate-100 hover:border-slate-300 text-slate-400 hover:text-slate-600 hover:bg-slate-50"
+                                  )}
+                               >
+                                  <Video className="w-8 h-8" /> 
+                                  <span>Online (Meet)</span>
+                               </button>
+                            </div>
+                         </div>
+
+                         {/* Tipo de Atendimento & Número Manual da Sessão */}
+                         <div className="space-y-4">
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Tipo de Atendimento (Consulta / Sessão)</label>
+                            <div className="grid grid-cols-2 gap-3">
+                              {[
+                                { value: 'consulta_inicial', label: '🌟 Consulta' },
+                                { value: 'sessao_avulsa', label: '🎯 Sessão Avulsa' },
+                                { value: 'sessao_pacote', label: '📦 Sessão de Pacote' },
+                                { value: 'retorno', label: '🔄 Retorno' },
+                              ].map(({ value, label }) => (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  onClick={() => setNewAppt({ ...newAppt, session_category: value } as any)}
+                                  className={cn(
+                                    "px-3 py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                    (newAppt as any).session_category === value
+                                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-indigo-300'
+                                  )}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="space-y-1.5 pt-1">
+                              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                                Número da Sessão (qual sessão está sendo realizada — manual)
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                placeholder="Ex: 1, 2, 3..."
+                                value={(newAppt as any).session_number ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setNewAppt({ ...newAppt, session_number: raw === '' ? '' : Math.max(1, parseInt(raw) || 1) } as any);
+                                }}
+                                className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                              />
+                            </div>
+                         </div>
+
+                         <div className="space-y-4">
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Terapeuta</label>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                               {therapists.map(t => (
+                                  <button 
+                                     key={t.id}
+                                     type="button"
+                                     onClick={() => setNewAppt({...newAppt, therapist_id: t.id, room_id: (t as any).room_id || newAppt.room_id || ''})}
+                                     className={cn(
+                                        "p-4 rounded-2xl border-2 text-left flex items-center gap-4 transition-all",
+                                        newAppt.therapist_id === t.id ? "border-indigo-500 bg-indigo-50" : "border-slate-100 bg-white hover:border-slate-200 hover:bg-slate-50"
+                                     )}
+                                  >
+                                     <div className={cn("w-12 h-12 rounded-xl flex items-center justify-center font-black text-xl", newAppt.therapist_id === t.id ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-400")}>{t.name.charAt(0)}</div>
+                                     <div>
+                                        <h4 className={cn("font-bold", newAppt.therapist_id === t.id ? "text-indigo-900" : "text-slate-700")}>{t.name}</h4>
+                                        {(t as any).room_id && rooms.find(r => r.id === (t as any).room_id) && (
+                                          <p className="text-xs text-indigo-500 font-bold flex items-center gap-1 mt-0.5">
+                                            <DoorOpen className="w-3 h-3" />
+                                            {rooms.find(r => r.id === (t as any).room_id)?.name}
+                                          </p>
+                                        )}
+                                     </div>
+                                  </button>
+                               ))}
+                            </div>
+                         </div>
+
+                         {/* Tag da Sala no Agendamento */}
+                         {rooms.length > 0 && newAppt.type !== 'Online' && (
+                           <div className="space-y-3">
+                             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
+                               <DoorOpen className="w-3.5 h-3.5 text-indigo-500" /> Sala de Atendimento (Tag da Sala)
+                             </label>
+                             <div className="flex flex-wrap gap-2">
+                               <button
+                                 type="button"
+                                 onClick={() => setNewAppt({ ...newAppt, room_id: '' })}
                                  className={cn(
-                                    "p-4 rounded-2xl border-2 text-left flex items-center gap-4 transition-all",
-                                    newAppt.therapist_id === t.id ? "border-indigo-500 bg-indigo-50" : "border-slate-100 bg-white hover:border-slate-200 hover:bg-slate-50"
+                                   "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                   !newAppt.room_id ? "bg-slate-800 text-white border-slate-800" : "bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300"
                                  )}
-                              >
-                                 <div className={cn("w-12 h-12 rounded-xl flex items-center justify-center font-black text-xl", newAppt.therapist_id === t.id ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-400")}>{t.name.charAt(0)}</div>
-                                 <div>
-                                    <h4 className={cn("font-bold", newAppt.therapist_id === t.id ? "text-indigo-900" : "text-slate-700")}>{t.name}</h4>
-                                    {(t as any).room_id && rooms.find(r => r.id === (t as any).room_id) && (
-                                      <p className="text-xs text-indigo-500 font-bold flex items-center gap-1 mt-0.5">
-                                        <DoorOpen className="w-3 h-3" />
-                                        {rooms.find(r => r.id === (t as any).room_id)?.name}
-                                      </p>
-                                    )}
-                                 </div>
-                              </button>
-                           ))}
-                        </div>
-                     </div>
+                               >
+                                 Sem sala definida
+                               </button>
+                               {rooms.map(r => (
+                                 <button
+                                   key={r.id}
+                                   type="button"
+                                   onClick={() => setNewAppt({ ...newAppt, room_id: r.id })}
+                                   className={cn(
+                                     "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer",
+                                     newAppt.room_id === r.id
+                                       ? "bg-indigo-50 border-indigo-500 text-indigo-800 shadow-xs"
+                                       : "bg-white border-slate-200 text-slate-600 hover:border-indigo-300"
+                                   )}
+                                 >
+                                   <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: r.color || '#6366f1' }} />
+                                   <span>{r.name}</span>
+                                 </button>
+                               ))}
+                             </div>
+                           </div>
+                         )}
+                       </>
+                     )}
                   </div>
                )}
 
@@ -2256,49 +2771,68 @@ export default function AgendaManager() {
                      Voltar
                   </button>
                   
-                  {wizardStep < 3 || (wizardStep === 3 && newAppt.batch_schedule) ? (
-                     <button 
-                        onClick={() => {
-                           if (wizardStep === 3 && newAppt.batch_schedule) {
-                               // Generate dates
-                               const pkg = patientPackages.find(p => p.id === newAppt.use_package_id);
-                               const sessionsToSchedule = newAppt.batch_count || (pkg ? Math.max(1, pkg.total_sessions - pkg.used_sessions) : 4);
-                               const dates = [];
-                               let currentDate = new Date(`${newAppt.date}T12:00:00`); // Use noon to avoid timezone shift on days
-                               for (let i = 0; i < sessionsToSchedule; i++) {
-                                  dates.push({
-                                     date: currentDate.toISOString().split('T')[0],
-                                     time: newAppt.time
-                                  });
-                                  // Increment according to recurrence
-                                  if (newAppt.recurrence === 'semanal') {
-                                     currentDate.setDate(currentDate.getDate() + 7);
-                                  } else if (newAppt.recurrence === 'quinzenal') {
-                                     currentDate.setDate(currentDate.getDate() + 14);
-                                  } else if (newAppt.recurrence === 'mensal') {
-                                     currentDate.setMonth(currentDate.getMonth() + 1);
-                                  }
-                               }
-                               setNewAppt(prev => ({...prev, batch_dates: dates}));
-                               setWizardStep(4);
-                           } else {
-                               setWizardStep(prev => prev + 1);
-                           }
-                        }}
-                        disabled={(wizardStep === 1 && !newAppt.therapist_id) || (wizardStep === 2 && (!newAppt.date || !newAppt.time)) || (wizardStep === 3 && !newAppt.patient_id)}
-                        className="px-8 py-4 bg-indigo-600 disabled:bg-indigo-300 disabled:cursor-not-allowed text-white rounded-2xl font-bold shadow-xl shadow-indigo-100 transition-all hover:bg-indigo-700 active:scale-95 flex items-center gap-2"
-                     >
-                        {wizardStep === 3 && newAppt.batch_schedule ? 'Revisar Datas Lote' : 'Avançar'} <ChevronRight className="w-4 h-4" />
-                     </button>
-                  ) : (
-                     <button 
-                        onClick={newAppt.batch_schedule ? handleAddBatchAppointments : handleAddAppointment}
-                        disabled={loading || !newAppt.patient_id}
+                  {newAppt.is_room_rental ? (
+                    wizardStep === 1 ? (
+                      <button
+                        onClick={() => setWizardStep(2)}
+                        disabled={!newAppt.room_id || !newAppt.renter_name.trim()}
+                        className="px-8 py-4 bg-amber-500 disabled:bg-amber-300 disabled:cursor-not-allowed text-white rounded-2xl font-bold shadow-xl shadow-amber-100 transition-all hover:bg-amber-600 active:scale-95 flex items-center gap-2"
+                      >
+                        Escolher Data e Horário <ChevronRight className="w-4 h-4" />
+                      </button>
+                    ) : (
+                      <button
+                        onClick={handleAddAppointment}
+                        disabled={loading || !newAppt.date || !newAppt.time || !newAppt.room_id || !newAppt.renter_name.trim()}
                         className="px-8 py-4 bg-emerald-500 disabled:bg-emerald-300 disabled:cursor-not-allowed text-white rounded-2xl font-bold shadow-xl shadow-emerald-100 transition-all hover:bg-emerald-600 active:scale-95 flex items-center gap-2"
-                     >
+                      >
                         {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : <CheckCircle2 className="w-5 h-5" />}
-                        {newAppt.batch_schedule ? 'Confirmar Lote de Agendamentos' : 'Confirmar Agendamento'}
-                     </button>
+                        Confirmar Locação da Sala
+                      </button>
+                    )
+                  ) : (
+                    wizardStep < 3 || (wizardStep === 3 && newAppt.batch_schedule) ? (
+                       <button 
+                          onClick={() => {
+                             if (wizardStep === 3 && newAppt.batch_schedule) {
+                                 const pkg = patientPackages.find(p => p.id === newAppt.use_package_id);
+                                 const sessionsToSchedule = newAppt.batch_count || (pkg ? Math.max(1, pkg.total_sessions - pkg.used_sessions) : 4);
+                                 const dates = [];
+                                 let currentDate = new Date(`${newAppt.date}T12:00:00`);
+                                 for (let i = 0; i < sessionsToSchedule; i++) {
+                                    dates.push({
+                                       date: currentDate.toISOString().split('T')[0],
+                                       time: newAppt.time
+                                    });
+                                    if (newAppt.recurrence === 'semanal') {
+                                       currentDate.setDate(currentDate.getDate() + 7);
+                                    } else if (newAppt.recurrence === 'quinzenal') {
+                                       currentDate.setDate(currentDate.getDate() + 14);
+                                    } else if (newAppt.recurrence === 'mensal') {
+                                       currentDate.setMonth(currentDate.getMonth() + 1);
+                                    }
+                                 }
+                                 setNewAppt(prev => ({...prev, batch_dates: dates}));
+                                 setWizardStep(4);
+                             } else {
+                                 setWizardStep(prev => prev + 1);
+                             }
+                          }}
+                          disabled={(wizardStep === 1 && !newAppt.therapist_id) || (wizardStep === 2 && (!newAppt.date || !newAppt.time)) || (wizardStep === 3 && !newAppt.patient_id)}
+                          className="px-8 py-4 bg-indigo-600 disabled:bg-indigo-300 disabled:cursor-not-allowed text-white rounded-2xl font-bold shadow-xl shadow-indigo-100 transition-all hover:bg-indigo-700 active:scale-95 flex items-center gap-2"
+                       >
+                          {wizardStep === 3 && newAppt.batch_schedule ? 'Revisar Datas Lote' : 'Avançar'} <ChevronRight className="w-4 h-4" />
+                       </button>
+                    ) : (
+                       <button 
+                          onClick={newAppt.batch_schedule ? handleAddBatchAppointments : handleAddAppointment}
+                          disabled={loading || !newAppt.patient_id}
+                          className="px-8 py-4 bg-emerald-500 disabled:bg-emerald-300 disabled:cursor-not-allowed text-white rounded-2xl font-bold shadow-xl shadow-emerald-100 transition-all hover:bg-emerald-600 active:scale-95 flex items-center gap-2"
+                       >
+                          {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : <CheckCircle2 className="w-5 h-5" />}
+                          {newAppt.batch_schedule ? 'Confirmar Lote de Agendamentos' : 'Confirmar Agendamento'}
+                       </button>
+                    )
                   )}
                </div>
             )}
@@ -2328,8 +2862,26 @@ export default function AgendaManager() {
                          {new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
                        </div>
                        <div>
-                         <h4 className="font-bold text-slate-900 text-lg">{app.patient_name}</h4>
-                         <p className="text-sm text-slate-500 font-medium">Com {app.therapist_name}</p>
+                         <div className="flex flex-wrap items-center gap-2">
+                           <h4 className="font-bold text-slate-900 text-lg">{app.patient_name}</h4>
+                           {app.room_name && (
+                             <span
+                               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-white border"
+                               style={{ borderColor: (app.room_color || '#6366f1') + '66', color: app.room_color || '#4f46e5' }}
+                             >
+                               <DoorOpen className="w-3 h-3" /> {app.room_name}
+                             </span>
+                           )}
+                           <span className={cn(
+                             "px-2 py-0.5 rounded-full text-[10px] font-black",
+                             app.is_room_rental ? "bg-amber-100 text-amber-800" : "bg-indigo-100 text-indigo-700"
+                           )}>
+                             {getSessionLabel(app) || 'Sessão'}
+                           </span>
+                         </div>
+                         <p className="text-sm text-slate-500 font-medium">
+                           {app.is_room_rental ? 'Locação para Terceiro' : `Com ${app.therapist_name}`}
+                         </p>
                        </div>
                      </div>
                      <div className="flex items-center gap-4">
@@ -2415,45 +2967,81 @@ export default function AgendaManager() {
                      </div>
                   </div>
 
-                  <div className="space-y-2">
-                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Tipo de Atendimento</label>
-                     <div className="grid grid-cols-2 gap-3">
-                        {([
-                          { value: 'consulta_inicial', label: 'Consulta Inicial', emoji: '🌟' },
-                          { value: 'sessao_avulsa',    label: 'Sessão Avulsa',    emoji: '🎯' },
-                          { value: 'sessao_pacote',    label: 'Sessão de Pacote', emoji: '📦' },
-                          { value: 'retorno',          label: 'Retorno',          emoji: '🔄' },
-                        ] as const).map(({ value, label, emoji }) => (
-                          <button
-                            key={value}
-                            type="button"
-                            onClick={() => setRescheduleData({ ...rescheduleData, session_category: value } as any)}
-                            className={cn(
-                              "py-3 px-4 rounded-2xl font-bold flex items-center justify-center gap-2 border-2 transition-all text-sm",
-                              (rescheduleData as any).session_category === value
-                                ? "bg-violet-50 border-violet-500 text-violet-700 shadow-sm"
-                                : "bg-white border-slate-200 text-slate-400 hover:border-slate-300"
-                            )}
-                          >
-                            <span>{emoji}</span> {label}
-                          </button>
-                        ))}
-                     </div>
-                  </div>
+                  {!reschedulingAppt.is_room_rental && (
+                    <>
+                      <div className="space-y-2">
+                         <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Tipo de Atendimento</label>
+                         <div className="grid grid-cols-2 gap-3">
+                            {([
+                              { value: 'consulta_inicial', label: 'Consulta',         emoji: '🌟' },
+                              { value: 'sessao_avulsa',    label: 'Sessão Avulsa',    emoji: '🎯' },
+                              { value: 'sessao_pacote',    label: 'Sessão de Pacote', emoji: '📦' },
+                              { value: 'retorno',          label: 'Retorno',          emoji: '🔄' },
+                            ] as const).map(({ value, label, emoji }) => (
+                              <button
+                                key={value}
+                                type="button"
+                                onClick={() => setRescheduleData({ ...rescheduleData, session_category: value } as any)}
+                                className={cn(
+                                  "py-3 px-4 rounded-2xl font-bold flex items-center justify-center gap-2 border-2 transition-all text-sm",
+                                  (rescheduleData as any).session_category === value
+                                    ? "bg-violet-50 border-violet-500 text-violet-700 shadow-sm"
+                                    : "bg-white border-slate-200 text-slate-400 hover:border-slate-300"
+                                )}
+                              >
+                                <span>{emoji}</span> {label}
+                              </button>
+                            ))}
+                         </div>
+                      </div>
 
-                  {(rescheduleData as any).session_category === 'sessao_pacote' && (
-                     <div className="space-y-2">
-                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Qual sessão do pacote?</label>
-                        <select
-                           value={(rescheduleData as any).session_number || 1}
-                           onChange={(e) => setRescheduleData({...rescheduleData, session_number: parseInt(e.target.value)} as any)}
-                           className="w-full p-5 bg-white border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 rounded-2xl outline-none font-bold text-slate-700 text-lg transition-all"
-                        >
-                           {[1,2,3,4,5,6,7,8,9,10,11,12].map(num => (
-                              <option key={num} value={num}>Sessão {num}</option>
-                           ))}
-                        </select>
-                     </div>
+                      <div className="space-y-2">
+                         <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Número da Sessão (manual)</label>
+                         <input
+                            type="number"
+                            min={1}
+                            placeholder="Ex: 1, 2, 3..."
+                            value={(rescheduleData as any).session_number ?? ''}
+                            onChange={(e) => setRescheduleData({
+                              ...rescheduleData,
+                              session_number: e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value) || 1)
+                            } as any)}
+                            className="w-full p-4 bg-white border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 rounded-2xl outline-none font-bold text-slate-700 text-base transition-all"
+                         />
+                      </div>
+                    </>
+                  )}
+
+                  {rooms.length > 0 && (rescheduleData as any).type !== 'Online' && (
+                    <div className="space-y-2">
+                       <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Sala de Atendimento (Tag da Sala)</label>
+                       <div className="flex flex-wrap gap-2">
+                         <button
+                           type="button"
+                           onClick={() => setRescheduleData({ ...rescheduleData, room_id: '' } as any)}
+                           className={cn(
+                             "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                             !(rescheduleData as any).room_id ? "bg-slate-800 text-white border-slate-800" : "bg-slate-50 text-slate-500 border-slate-200"
+                           )}
+                         >
+                           Sem sala
+                         </button>
+                         {rooms.map(r => (
+                           <button
+                             key={r.id}
+                             type="button"
+                             onClick={() => setRescheduleData({ ...rescheduleData, room_id: r.id } as any)}
+                             className={cn(
+                               "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer",
+                               (rescheduleData as any).room_id === r.id ? "bg-indigo-50 border-indigo-500 text-indigo-800" : "bg-white border-slate-200 text-slate-600"
+                             )}
+                           >
+                             <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: r.color || '#6366f1' }} />
+                             {r.name}
+                           </button>
+                         ))}
+                       </div>
+                    </div>
                   )}
 
                   <div className="space-y-2">

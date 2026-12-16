@@ -132,26 +132,11 @@ export async function sendWhatsAppMessage(
                 })
               });
 
-              // Se a instância principal falhar e houver outra conectada (ex: lumina_igrejalumina), tenta fallback de instância
-              if (!directRes.ok && instanceName === 'tzion') {
-                directRes = await fetch(`${EVOLUTION_API_URL}/sendText/lumina_igrejalumina`, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                  },
-                  body: JSON.stringify({
-                    number: waNumber,
-                    text: message,
-                    options: { delay: 1200, presence: 'composing', linkPreview: false }
-                  })
-                });
-              }
-
+              // Envio estrito pela instância oficial da clínica (sem fallback para instâncias de terceiros)
               if (directRes.ok) {
                 status = 'sent';
               } else {
-                console.error('Falha no envio direto via Evolution API:', await directRes.text());
+                console.error(`[WHATSAPP] Falha no envio direto via Evolution API na instância oficial (${instanceName}):`, await directRes.text());
               }
             } catch (directErr) {
               console.error('Erro no envio direto Evolution API:', directErr);

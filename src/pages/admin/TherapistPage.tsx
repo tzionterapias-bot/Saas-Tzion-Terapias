@@ -1,21 +1,30 @@
-﻿﻿import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   Calendar, Users, DollarSign, User, ClipboardList, 
   Clock, CheckCircle2, ChevronRight, Plus, Search,
   TrendingUp, Star, Award, Settings, Bell, MessageSquare, X, Save, FileText as FileIcon,
   Image as ImageIcon, MapPin, Video, MonitorSmartphone, Filter, History, Trash2, AlertCircle,
-  Receipt, Percent, Loader2, Camera, PlayCircle, Lock, MoreHorizontal, CalendarOff, BanIcon
+  Receipt, Percent, Loader2, Camera, PlayCircle, Lock, MoreHorizontal, CalendarOff, BanIcon, Sparkles
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
 import PatientProfileModal from '@/src/components/patient/PatientProfileModal';
+import ClinicalEvaluationModal from '@/src/components/patient/ClinicalEvaluationModal';
 import SessionLogger from '@/src/components/dashboard/SessionLogger';
 import { useAuth } from '@/src/contexts/AuthContext';
 import { useActiveSession } from '@/src/contexts/ActiveSessionContext';
 import { sendWhatsAppMessage } from '@/src/lib/whatsapp';
 import { getSystemBaseUrl } from '@/src/utils/systemUrl';
 import { playCheckinChime } from '@/src/lib/soundAlerts';
+import { buildAppointmentLocationText, formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
+import {
+  DEFAULT_ANAMNESIS_FIELDS,
+  extractPart1Responses,
+  hasPart1Filled,
+  hasPart2Filled,
+  pickPatientAnamnesisTemplate
+} from '@/src/utils/anamnesisDefaults';
 
 export default function TherapistPage() {
   const navigate = useNavigate();
@@ -41,6 +50,7 @@ export default function TherapistPage() {
   const [editResponses, setEditResponses] = useState<Record<string, any>>({});
   const [activeTemplate, setActiveTemplate] = useState<any>(null);
   const [isResponsible, setIsResponsible] = useState<boolean>(false);
+  const [showClinicalEvalModal, setShowClinicalEvalModal] = useState<boolean>(false);
   const [showSessionLoggerModal, setShowSessionLoggerModal] = useState<boolean>(false);
   const [currentGoal, setCurrentGoal] = useState<any>(null);
   
@@ -168,7 +178,7 @@ export default function TherapistPage() {
 
       const promises: Promise<any>[] = [
         Promise.resolve(supabase.from('appointments')
-          .select('*, patients(name)')
+          .select('*, patients(name), rooms(id, name, color)')
           .eq('therapist_id', therapistId)
           .gte('start_time', cutoffStart.toISOString())
           .lte('start_time', cutoffEnd.toISOString())
@@ -228,15 +238,31 @@ export default function TherapistPage() {
         const profRes = results[6];
         const roomsRes = results[7];
 
-        const allPats = (patRes?.data || []).filter((p: any) => p.status?.toLowerCase() !== 'lead');
-        if (user?.role === 'terapeuta' || therapistId) {
-          const apptPatientIds = new Set((appRes?.data || []).map((a: any) => a.patient_id).filter(Boolean));
-          const filteredPats = allPats.filter((p: any) => 
-            apptPatientIds.has(p.id) || p.therapist_id === therapistId || p.responsible_therapist_id === therapistId
+        const patList = patRes?.data || [];
+        const apptPatientIds = new Set((appRes?.data || []).map((a: any) => a.patient_id).filter(Boolean));
+
+        // Auto-heal: se algum paciente tem agendamento e ainda está com status 'lead', promove para 'Ativo'
+        const leadsWithAppt = patList.filter((p: any) => apptPatientIds.has(p.id) && (p.status?.toLowerCase() === 'lead' || !p.status));
+        if (leadsWithAppt.length > 0) {
+          const leadIds = leadsWithAppt.map((p: any) => p.id);
+          supabase.from('patients').update({ status: 'Ativo' }).in('id', leadIds).then(
+            () => console.log('[PATIENT_SYNC] Pacientes promovidos para Ativo por possuírem agendamento:', leadIds),
+            (err) => console.warn('[PATIENT_SYNC] Erro ao atualizar status:', err)
           );
+        }
+
+        if (user?.role === 'terapeuta' || therapistId) {
+          const filteredPats = patList.filter((p: any) => {
+            // Se o paciente possui agendamento com este terapeuta, SEMPRE exibe no quadro de pacientes e prontuário
+            if (apptPatientIds.has(p.id)) return true;
+            if (p.therapist_id === therapistId || p.responsible_therapist_id === therapistId) {
+              return p.status?.toLowerCase() !== 'lead';
+            }
+            return false;
+          });
           setAssignedPatients(filteredPats);
         } else {
-          setAssignedPatients(allPats);
+          setAssignedPatients(patList.filter((p: any) => p.status?.toLowerCase() !== 'lead' || apptPatientIds.has(p.id)));
         }
 
         if (roomsRes?.data) setRooms(roomsRes.data);
@@ -398,23 +424,24 @@ export default function TherapistPage() {
           family_history: anaData?.family_history || '',
           lifestyle: anaData?.lifestyle || '',
         });
-        setEditResponses(anaData?.responses || {});
+        setEditResponses(extractPart1Responses(anaData?.responses));
 
-        // Load appropriate template
+        // Load appropriate template (1ª Parte - Paciente)
         let templateToLoad = null;
         if (anaData?.template_id) {
           const { data: tmpl } = await supabase.from('clinical_templates').select('*').eq('id', anaData.template_id).maybeSingle();
-          templateToLoad = tmpl;
-        } else {
+          if (tmpl && !String(tmpl.title || '').toLowerCase().includes('avaliação clínica')) {
+            templateToLoad = tmpl;
+          }
+        }
+        if (!templateToLoad) {
           const { data: activeTmpls } = await supabase
             .from('clinical_templates')
             .select('*')
             .eq('category', 'anamnesis')
             .eq('active', true)
             .order('created_at', { ascending: false });
-          if (activeTmpls && activeTmpls.length > 0) {
-            templateToLoad = activeTmpls[0];
-          }
+          templateToLoad = pickPatientAnamnesisTemplate(activeTmpls);
         }
         setActiveTemplate(templateToLoad);
       };
@@ -448,15 +475,20 @@ export default function TherapistPage() {
 
     const { data: existing } = await supabase
       .from('patient_anamnesis')
-      .select('id')
+      .select('id, responses')
       .eq('patient_id', selectedPatient.id)
       .maybeSingle();
       
+    const mergedResponses = {
+      ...(existing?.responses && typeof existing.responses === 'object' ? existing.responses : {}),
+      ...extractPart1Responses(editResponses),
+    };
+
     let error;
     const payload = {
       patient_id: selectedPatient.id,
       template_id: activeTemplate?.id || null,
-      responses: editResponses,
+      responses: mergedResponses,
       complaint: comp,
       family_history: fam,
       lifestyle: life,
@@ -563,8 +595,10 @@ export default function TherapistPage() {
             const slotEnd = new Date(slotStart.getTime() + 60 * 60 * 1000);
             
             // Bloqueia horários passados se o dia for hoje
-            const isToday = rescheduleData.date === new Date().toISOString().split('T')[0];
-            if (isToday && slotStart < new Date()) {
+            const nowLocal = new Date();
+            const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+            const isToday = rescheduleData.date === todayLocal;
+            if (isToday && slotStart < nowLocal) {
                 return false;
             }
             
@@ -602,8 +636,12 @@ export default function TherapistPage() {
       if (error) throw error;
 
       // Busca contatos para enviar avisos
-      const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', event.patient_id).single();
-      const { data: therapistData } = await supabase.from('therapists').select('phone, name').eq('id', event.therapist_id).single();
+      const { data: patientData } = event.patient_id
+        ? await supabase.from('patients').select('phone, name').eq('id', event.patient_id).maybeSingle()
+        : { data: null };
+      const { data: therapistData } = event.therapist_id
+        ? await supabase.from('therapists').select('phone, name').eq('id', event.therapist_id).maybeSingle()
+        : { data: null };
       const dataFormatada = new Date(event.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
       const horaFormatada = new Date(event.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
 
@@ -633,32 +671,25 @@ export default function TherapistPage() {
 
       // Envia notificações via WhatsApp
       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+      const cancelRoomName = event.rooms?.name || '';
+      const cancelLocationText = buildAppointmentLocationText(
+        event.type,
+        'Av. Marginal Neblina, Neblina Shopping, 2º andar',
+        cancelRoomName,
+        event.meet_link
+      );
+
       if (patientData && patientData.phone) {
          const firstName = patientData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
 
-         let msg = `Olá, *${firstName}*! 👋\n\nConfirmamos o cancelamento da sua sessão na *Clínica Tzion Terapias*.\n\n📅 *Data original:* ${dataFormatada} às ${horaFormatada}
-👤 *Terapeuta:* ${therapistData?.name || 'Terapeuta'}\n\nSe precisar reagendar, entre em contato conosco! 💙`;
+         let msg = `Olá, *${firstName}*! 👋\n\nConfirmamos o cancelamento da sua sessão na *Clínica Tzion Terapias*.\n\n📅 *Data original:* ${dataFormatada}\n⏰ *Horário:* ${horaFormatada}\n📍 *Local:* ${cancelLocationText}\n👤 *Terapeuta:* ${therapistData?.name || 'Terapeuta'}\n\nSe precisar reagendar, entre em contato conosco! 💙`;
          await sendWhatsAppMessage(event.patient_id, patientData.phone, msg, 'appointment_cancelled');
       }
 
       if (therapistData && therapistData.phone) {
          const firstNameT = therapistData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
 
-         let msg = `Olá, *${firstNameT}*! ⚠️\n\nA sessão com o(a) paciente *${patientName}* agendada para ${dataFormatada} às ${horaFormatada} foi *cancelada/desmarcada*.`;
+         let msg = `Olá, *${firstNameT}*! ⚠️\n\nA sessão com o(a) paciente *${patientName}* agendada para ${dataFormatada} às ${horaFormatada} (${cancelLocationText}) foi *cancelada/desmarcada*.`;
          await sendWhatsAppMessage(null, therapistData.phone, msg, 'appointment_cancelled_therapist');
       }
 
@@ -696,6 +727,7 @@ export default function TherapistPage() {
          date: initialDate,
          time: '',
          type: app.type || 'Presencial',
+         room_id: app.room_id || '',
          session_category: app.session_category || 'sessao_avulsa',
          session_number: app.session_number || 1
       } as any);
@@ -715,6 +747,27 @@ export default function TherapistPage() {
       const startTime = `${rescheduleData.date}T${rescheduleData.time}:00${tzOffset}`;
       const endTime = new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString();
       const finalType = (rescheduleData as any).type || reschedulingAppt.type || 'Presencial';
+      const finalRoomId = finalType === 'Online'
+        ? null
+        : ((rescheduleData as any).room_id !== undefined ? ((rescheduleData as any).room_id || null) : (reschedulingAppt.room_id || null));
+
+      if (finalRoomId && finalType !== 'Online') {
+        const { data: roomConflicts } = await supabase
+          .from('appointments')
+          .select('id')
+          .eq('room_id', finalRoomId)
+          .neq('id', reschedulingAppt.id)
+          .lt('start_time', endTime)
+          .gt('end_time', startTime)
+          .neq('status', 'cancelled')
+          .neq('type', 'Online');
+        if (roomConflicts && roomConflicts.length > 0) {
+          setToastMessage('Conflito de sala! Esta sala já está ocupada neste horário.');
+          setTimeout(() => setToastMessage(null), 4000);
+          setLoading(false);
+          return;
+        }
+      }
 
       const { error } = await supabase
         .from('appointments')
@@ -722,6 +775,7 @@ export default function TherapistPage() {
           start_time: startTime,
           end_time: endTime,
           type: finalType,
+          room_id: finalRoomId,
           session_category: (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa',
           session_number: (rescheduleData as any).session_number || reschedulingAppt.session_number || null
         })
@@ -745,8 +799,12 @@ export default function TherapistPage() {
       }
 
       // Busca contatos para enviar avisos
-      const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', reschedulingAppt.patient_id).single();
-      const { data: therapistData } = await supabase.from('therapists').select('phone, name').eq('id', reschedulingAppt.therapist_id).single();
+      const { data: patientData } = reschedulingAppt.patient_id
+        ? await supabase.from('patients').select('phone, name').eq('id', reschedulingAppt.patient_id).maybeSingle()
+        : { data: null };
+      const { data: therapistData } = reschedulingAppt.therapist_id
+        ? await supabase.from('therapists').select('phone, name').eq('id', reschedulingAppt.therapist_id).maybeSingle()
+        : { data: null };
       const dataFormatada = new Date(startTime).toLocaleDateString('pt-BR');
       const newTime = rescheduleData.time;
       const patientName = patientData?.name || reschedulingAppt.patients?.name || reschedulingAppt.patient_name || 'Paciente';
@@ -782,25 +840,23 @@ export default function TherapistPage() {
 
       // Envia notificações via WhatsApp
       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
+      const roomName = rooms.find(r => r.id === finalRoomId)?.name || reschedulingAppt.rooms?.name || '';
+      const locationText = buildAppointmentLocationText(
+        finalType,
+        localAddress,
+        roomName,
+        reschedulingAppt.meet_link
+      );
+      const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
+      const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || null;
+      const sessionTypeName = formatSessionBadgeLabel(catStr, numVal) || 'Sessão Avulsa';
+
       if (patientData && patientData.phone) {
          const firstName = patientData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
 
-         let msg = `Olá, *${firstName}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n🏷️ *Atendimento:* ${sessionTypeName}\n\n`;
-         if (finalType === 'Online') {
-            if (reschedulingAppt.meet_link) {
-               msg += `💻 *Acesso à Sessão Online:*\n🔗 ${reschedulingAppt.meet_link}\n\n`;
-            } else {
-               msg += `💻 *Sessão Online:*\nO link do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão. Fique de olho!\n\n`;
-            }
-         } else {
-            msg += `📍 *Local Presencial:*\n${localAddress}\n\n`;
+         let msg = `Olá, *${firstName}*! ✨\n\nSua sessão na *Clínica Tzion Terapias* foi reagendada com sucesso!\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n📌 *Local:* ${locationText}\n🏷️ *Atendimento:* ${sessionTypeName}\n\n`;
+         if (finalType === 'Online' && !reschedulingAppt.meet_link) {
+            msg += `💻 *Sessão Online:*\nO link seguro do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão. Fique de olho!\n\n`;
          }
          msg += `Um abraço e te esperamos! 💙`;
          await sendWhatsAppMessage(reschedulingAppt.patient_id, patientData.phone, msg, 'appointment_rescheduled');
@@ -808,18 +864,7 @@ export default function TherapistPage() {
 
       if (therapistData && therapistData.phone) {
          const firstNameT = therapistData.name.split(' ')[0];
-         const catStr = (rescheduleData as any).session_category || reschedulingAppt.session_category || 'sessao_avulsa';
-         const numVal = (rescheduleData as any).session_number || reschedulingAppt.session_number || 1;
-         let sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'consulta_inicial') sessionTypeName = 'Consulta Inicial 🌟';
-         if (catStr === 'sessao_avulsa') sessionTypeName = 'Sessão Avulsa 🎯';
-         if (catStr === 'sessao_pacote') sessionTypeName = 'Sessão de Pacote 📦 (Sessão ' + numVal + ')';
-         if (catStr === 'retorno') sessionTypeName = 'Retorno 🔄';
-
-         let msg = `Olá, *${firstNameT}*! 🔄\n\nA sessão do paciente *${patientName}* foi reagendada.\n\n📅 *Novo horário:* ${dataFormatada} às ${newTime}\n📍 *Modalidade:* ${finalType}\n`;
-         if (finalType === 'Online' && reschedulingAppt.meet_link) {
-            msg += `\n🔗 *Link do Meet da Sessão:*\n${reschedulingAppt.meet_link}`;
-         }
+         let msg = `Olá, *${firstNameT}*! 🔄\n\nA sessão do paciente *${patientName}* foi reagendada.\n\n📅 *Nova Data:* ${dataFormatada}\n⏰ *Novo Horário:* ${newTime}\n📍 *Modalidade:* ${finalType}\n📌 *Local:* ${locationText}\n🏷️ *Atendimento:* ${sessionTypeName}`;
          await sendWhatsAppMessage(null, therapistData.phone, msg, 'appointment_rescheduled_therapist');
       }
 
@@ -974,6 +1019,14 @@ export default function TherapistPage() {
     }]).select('id').single();
     
     if (!error && createdAppt) {
+      // Promover paciente para 'Ativo' caso conste como lead
+      try {
+        await supabase
+          .from('patients')
+          .update({ status: 'Ativo', therapist_id: finalTherapistId })
+          .eq('id', newApp.patient_id)
+          .or('status.ilike.lead,status.is.null');
+      } catch (_) {}
       // Automação: Envio de WhatsApp para o Paciente
       const { data: patientData } = await supabase.from('patients').select('phone, name').eq('id', newApp.patient_id).single();
       
@@ -1099,30 +1152,23 @@ export default function TherapistPage() {
           console.error("Erro ao buscar endereço da clínica:", err);
       }
 
-      // 3. Envia WhatsApps
+      // 3. Envia WhatsApps com Data, Hora e Local
       const { sendWhatsAppMessage } = await import('@/src/lib/whatsapp');
-      if (patientData && patientData.phone) {
-         const catStrNew = (newApp as any).session_category || 'sessao_avulsa';
-         const numValNew = (newApp as any).session_number || 1;
-         let sessionTypeNameNew = 'Sessão Avulsa 🎯';
-         if (catStrNew === 'consulta_inicial') sessionTypeNameNew = 'Consulta Inicial 🌟';
-         if (catStrNew === 'sessao_avulsa') sessionTypeNameNew = 'Sessão Avulsa 🎯';
-         if (catStrNew === 'sessao_pacote') sessionTypeNameNew = 'Sessão de Pacote 📦 (Sessão ' + numValNew + ')';
-         if (catStrNew === 'retorno') sessionTypeNameNew = 'Retorno 🔄';
+      const roomNameNew = rooms.find(r => r.id === newApp.room_id)?.name || null;
+      const locationTextNew = buildAppointmentLocationText(newApp.type, localAddress, roomNameNew, meetLink);
+      const catStrNew = (newApp as any).session_category || 'sessao_avulsa';
+      const numValNew = (newApp as any).session_number || null;
+      const sessionTypeNameNew = formatSessionBadgeLabel(catStrNew, numValNew);
 
+      if (patientData && patientData.phone) {
          let mensagem = `Olá, *${patientData.name.split(' ')[0]}*! ✨\n\n`;
          mensagem += `Seu agendamento na *Clínica Tzion Terapias* está confirmado!\n\n`;
          mensagem += `📅 *Data:* ${dataFormatada}\n`;
          mensagem += `⏰ *Horário:* ${horaFormatada}\n`;
-         mensagem += `📍 *Modalidade:* ${newApp.type}\n🏷️ *Atendimento:* ${sessionTypeNameNew}\n\n`;
+         mensagem += `📍 *Modalidade:* ${newApp.type}\n🏷️ *Atendimento:* ${sessionTypeNameNew}\n📍 *Local:* ${locationTextNew}\n\n`;
 
-         if (meetLink && newApp.type === 'Online') {
-             mensagem += `💻 *Acesso à Sessão Online:*\n🔗 ${meetLink}\n\n`;
-             mensagem += `Acesse o link com uns minutinhos de antecedência. Qualquer imprevisto, é só nos avisar!\n\n`;
-         } else if (newApp.type === 'Online') {
+         if (newApp.type === 'Online' && !meetLink) {
              mensagem += `💻 *Sessão Online:*\nO link seguro do Google Meet será gerado pelo seu terapeuta e enviado logo antes da sessão. Fique de olho!\n\n`;
-         } else {
-             mensagem += `📍 *Local Presencial:*\n${localAddress}\n\n`;
          }
          mensagem += `Um abraço e te esperamos! 💙`;
          await sendWhatsAppMessage(newApp.patient_id, patientData.phone, mensagem, 'appointment_created');
@@ -1132,12 +1178,10 @@ export default function TherapistPage() {
          let msgTerapeuta = `Olá, *${therapistData.name.split(' ')[0]}*! 👋\n\n`;
          msgTerapeuta += `Você tem um novo agendamento marcado.\n\n`;
          msgTerapeuta += `👤 *Paciente:* ${patientData?.name || 'Não informado'}\n`;
-         msgTerapeuta += `📅 *Quando:* ${dataFormatada} às ${horaFormatada}\n`;
-         msgTerapeuta += `📍 *Tipo:* ${newApp.type}\n`;
-         
-         if (meetLink && newApp.type === 'Online') {
-             msgTerapeuta += `\n🔗 *Link do Meet da Sessão:*\n${meetLink}`;
-         }
+         msgTerapeuta += `🏷️ *Atendimento:* ${sessionTypeNameNew}\n`;
+         msgTerapeuta += `📅 *Data:* ${dataFormatada}\n`;
+         msgTerapeuta += `⏰ *Horário:* ${horaFormatada}\n`;
+         msgTerapeuta += `📍 *Local:* ${locationTextNew}\n`;
          await sendWhatsAppMessage(null, therapistData.phone, msgTerapeuta, 'appointment_created_therapist');
       }
 
@@ -2833,9 +2877,67 @@ export default function TherapistPage() {
 
                      return (
                        <div className="space-y-6 animate-in fade-in duration-300">
-                         {activeTemplate && activeTemplate.fields && activeTemplate.fields.length > 0 ? (
-                           // Render dynamic template fields
-                           activeTemplate.fields.map((field: any, idx: number) => {
+                         {/* 2ª PARTE: ENTREVISTA PESSOAL DO TERAPEUTA */}
+                         <div className="p-5 bg-gradient-to-br from-indigo-50/90 via-white to-violet-50/70 rounded-2xl border border-indigo-200/80 shadow-sm space-y-3">
+                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                             <div>
+                               <div className="flex flex-wrap items-center gap-2">
+                                 <h5 className="text-sm font-black text-slate-900">2ª Parte — Entrevista Pessoal (Terapeuta)</h5>
+                                 <span className={cn(
+                                   "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase",
+                                   hasPart2Filled(patientAnamnesis) ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-700"
+                                 )}>
+                                   {hasPart2Filled(patientAnamnesis) ? 'Preenchida' : 'Pendente de Entrevista'}
+                                 </span>
+                               </div>
+                               <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                                 Complemento clínico preenchido por você em entrevista pessoal com o paciente (Linha do Tempo, Barômetro, Anamnese Clínica, HTP, Demanda e Programa).
+                               </p>
+                             </div>
+                             <button
+                               type="button"
+                               onClick={() => setShowClinicalEvalModal(true)}
+                               className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-md shadow-indigo-100 transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer active:scale-95"
+                             >
+                               <Sparkles className="w-3.5 h-3.5" />
+                               {hasPart2Filled(patientAnamnesis) ? 'Editar 2ª Parte' : 'Preencher 2ª Parte (Entrevista)'}
+                             </button>
+                           </div>
+                           {hasPart2Filled(patientAnamnesis) && patientAnamnesis?.responses?.clinical_evaluation && (
+                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-indigo-100">
+                               {patientAnamnesis.responses.clinical_evaluation.defined_demand && (
+                                 <div className="p-3 bg-white rounded-xl border border-indigo-100">
+                                   <p className="text-[9px] font-black text-indigo-600 uppercase tracking-widest mb-0.5">Demanda Definida</p>
+                                   <p className="text-xs font-semibold text-slate-700 line-clamp-2">{patientAnamnesis.responses.clinical_evaluation.defined_demand}</p>
+                                 </div>
+                               )}
+                               {patientAnamnesis.responses.clinical_evaluation.therapeutic_program && (
+                                 <div className="p-3 bg-white rounded-xl border border-emerald-100">
+                                   <p className="text-[9px] font-black text-emerald-700 uppercase tracking-widest mb-0.5">Programa Terapêutico</p>
+                                   <p className="text-xs font-semibold text-slate-700 line-clamp-2">{patientAnamnesis.responses.clinical_evaluation.therapeutic_program}</p>
+                                 </div>
+                               )}
+                             </div>
+                           )}
+                         </div>
+
+                         {/* 1ª PARTE: FICHA INICIAL DO PACIENTE */}
+                         <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+                           <div>
+                             <div className="flex items-center gap-2">
+                               <h5 className="text-xs font-black text-slate-800 uppercase tracking-wide">1ª Parte — Ficha Inicial (Enviada ao Paciente)</h5>
+                               <span className={cn(
+                                 "px-2 py-0.5 rounded-full text-[9px] font-black uppercase",
+                                 hasPart1Filled(patientAnamnesis) ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-200 text-slate-500"
+                               )}>
+                                 {hasPart1Filled(patientAnamnesis) ? 'Preenchida' : 'Aguardando'}
+                               </span>
+                             </div>
+                             <p className="text-[11px] text-slate-500 font-medium">Triagem inicial respondida via link (não conta como avaliação clínica).</p>
+                           </div>
+                         </div>
+
+                         {(activeTemplate?.fields?.length ? activeTemplate.fields : DEFAULT_ANAMNESIS_FIELDS).map((field: any, idx: number) => {
                              const val = editResponses[field.id] !== undefined ? editResponses[field.id] : '';
                              return (
                                <div key={field.id} className="space-y-2">
@@ -2914,39 +3016,7 @@ export default function TherapistPage() {
                                  )}
                                </div>
                              );
-                           })
-                         ) : (
-                           // Render legacy fields fallback
-                           <>
-                             <div className="space-y-2">
-                               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Queixa Principal & Motivo da Busca</label>
-                               <textarea 
-                                 value={editAnamnesis.complaint}
-                                 onChange={(e) => setEditAnamnesis({...editAnamnesis, complaint: e.target.value})}
-                                 className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none min-h-[100px] focus:ring-4 focus:ring-indigo-500/10 transition-all font-medium text-slate-700"
-                                 placeholder="Descreva a queixa principal do paciente..."
-                               />
-                             </div>
-                             <div className="space-y-2">
-                               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Histórico Familiar</label>
-                               <textarea 
-                                 value={editAnamnesis.family_history}
-                                 onChange={(e) => setEditAnamnesis({...editAnamnesis, family_history: e.target.value})}
-                                 className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none min-h-[100px] focus:ring-4 focus:ring-indigo-500/10 transition-all font-medium text-slate-700"
-                                 placeholder="Dinâmica familiar, doenças genéticas..."
-                               />
-                             </div>
-                             <div className="space-y-2">
-                               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Estilo de Vida & Hábitos</label>
-                               <textarea 
-                                 value={editAnamnesis.lifestyle}
-                                 onChange={(e) => setEditAnamnesis({...editAnamnesis, lifestyle: e.target.value})}
-                                 className="w-full px-6 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none min-h-[100px] focus:ring-4 focus:ring-indigo-500/10 transition-all font-medium text-slate-700"
-                                 placeholder="Rotina, sono, alimentação..."
-                               />
-                             </div>
-                           </>
-                         )}
+                           })}
                          <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
                            <button onClick={() => { setShowRecordModal(false); setSelectedPatient(null); }} className="px-8 py-4 bg-slate-100 text-slate-600 rounded-2xl font-bold hover:bg-slate-200 transition-all">Fechar</button>
                            <button 
@@ -2959,7 +3029,7 @@ export default function TherapistPage() {
                              onClick={handleSaveAnamnesis}
                              className="px-8 py-4 bg-indigo-600 text-white rounded-2xl font-bold shadow-xl shadow-indigo-100 hover:bg-indigo-700 transition-all flex items-center gap-2"
                            >
-                             <Save className="w-5 h-5" /> Salvar Anamnese
+                             <Save className="w-5 h-5" /> Salvar 1ª Parte
                            </button>
                          </div>
                        </div>
@@ -3102,7 +3172,7 @@ export default function TherapistPage() {
                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Tipo de Atendimento</label>
                     <div className="grid grid-cols-2 gap-3">
                        {([
-                         { value: 'consulta_inicial', label: 'Consulta Inicial', emoji: '🌟' },
+                         { value: 'consulta_inicial', label: 'Consulta',         emoji: '🌟' },
                          { value: 'sessao_avulsa',    label: 'Sessão Avulsa',    emoji: '🎯' },
                          { value: 'sessao_pacote',   label: 'Sessão de Pacote', emoji: '📦' },
                          { value: 'retorno',          label: 'Retorno',          emoji: '🔄' },
@@ -3123,20 +3193,20 @@ export default function TherapistPage() {
                        ))}
                     </div>
                  </div>
-                 {(newApp as any).session_category === 'sessao_pacote' && (
-                   <div className="space-y-2">
-                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Qual sessão do pacote?</label>
-                      <select
-                         value={(newApp as any).session_number || 1}
-                         onChange={(e) => setNewApp({...newApp, session_number: parseInt(e.target.value)} as any)}
-                         className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none appearance-none font-bold text-slate-700 cursor-pointer"
-                      >
-                         {[1,2,3,4,5,6,7,8,9,10,11,12].map(num => (
-                            <option key={num} value={num}>Sessão {num}</option>
-                         ))}
-                      </select>
-                   </div>
-                 )}
+                 <div className="space-y-2">
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">Número da Sessão (manual)</label>
+                    <input
+                       type="number"
+                       min={1}
+                       placeholder="Ex: 1, 2, 3..."
+                       value={(newApp as any).session_number ?? ''}
+                       onChange={(e) => setNewApp({
+                         ...newApp,
+                         session_number: e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value) || 1)
+                       } as any)}
+                       className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none font-bold text-slate-700"
+                    />
+                 </div>
                  <button 
                   onClick={handleCreateAppointment}
                   className="w-full py-5 bg-indigo-600 text-white rounded-2xl font-bold shadow-2xl shadow-indigo-100 hover:bg-indigo-700 transition-all flex items-center justify-center gap-2"
@@ -3273,7 +3343,7 @@ export default function TherapistPage() {
                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Tipo de Atendimento</label>
                      <div className="grid grid-cols-2 gap-3">
                         {([
-                          { value: 'consulta_inicial', label: 'Consulta Inicial', emoji: '🌟' },
+                          { value: 'consulta_inicial', label: 'Consulta',         emoji: '🌟' },
                           { value: 'sessao_avulsa',    label: 'Sessão Avulsa',    emoji: '🎯' },
                           { value: 'sessao_pacote',    label: 'Sessão de Pacote', emoji: '📦' },
                           { value: 'retorno',          label: 'Retorno',          emoji: '🔄' },
@@ -3295,20 +3365,20 @@ export default function TherapistPage() {
                      </div>
                   </div>
 
-                  {(rescheduleData as any).session_category === 'sessao_pacote' && (
-                     <div className="space-y-2">
-                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Qual sessão do pacote?</label>
-                        <select
-                           value={(rescheduleData as any).session_number || 1}
-                           onChange={(e) => setRescheduleData({...rescheduleData, session_number: parseInt(e.target.value)} as any)}
-                           className="w-full p-5 bg-white border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 rounded-2xl outline-none font-bold text-slate-700 text-lg transition-all"
-                        >
-                           {[1,2,3,4,5,6,7,8,9,10,11,12].map(num => (
-                              <option key={num} value={num}>Sessão {num}</option>
-                           ))}
-                        </select>
-                     </div>
-                  )}
+                  <div className="space-y-2">
+                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Número da Sessão (manual)</label>
+                     <input
+                        type="number"
+                        min={1}
+                        placeholder="Ex: 1, 2, 3..."
+                        value={(rescheduleData as any).session_number ?? ''}
+                        onChange={(e) => setRescheduleData({
+                          ...rescheduleData,
+                          session_number: e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value) || 1)
+                        } as any)}
+                        className="w-full p-4 bg-white border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 rounded-2xl outline-none font-bold text-slate-700 text-base transition-all"
+                     />
+                  </div>
 
                   <div className="space-y-2">
                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Nova Data</label>
@@ -3408,6 +3478,20 @@ export default function TherapistPage() {
               </div>
            </div>
         </div>
+      )}
+
+      {/* Modal 2ª Parte: Entrevista Pessoal / Avaliação Clínica */}
+      {showClinicalEvalModal && selectedPatient && (
+        <ClinicalEvaluationModal
+          isOpen={showClinicalEvalModal}
+          onClose={() => setShowClinicalEvalModal(false)}
+          patientId={selectedPatient.id}
+          patientName={selectedPatient.name || 'Paciente'}
+          onSaved={async () => {
+            const { data: ana } = await supabase.from('patient_anamnesis').select('*').eq('patient_id', selectedPatient.id).maybeSingle();
+            setPatientAnamnesis(ana || null);
+          }}
+        />
       )}
 
       {/* Native Toast */}

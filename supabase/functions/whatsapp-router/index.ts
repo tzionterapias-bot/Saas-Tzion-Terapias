@@ -80,7 +80,7 @@ serve(async (req) => {
 
         const { data: appointments } = await supabase
           .from('appointments')
-          .select('*, therapists(name, phone)')
+          .select('*, therapists(name, phone), rooms(name)')
           .eq('patient_id', patient.id)
           .eq('status', 'scheduled')
           .gte('start_time', startOfToday)
@@ -91,6 +91,13 @@ serve(async (req) => {
           const appointment = appointments[0];
           const time = new Date(appointment.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
           const dateStr = new Date(appointment.start_time).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+          const { data: clinicSett } = await supabase.from('settings').select('value').eq('key', 'clinic_profile').maybeSingle();
+          const clinicAddr = clinicSett?.value?.address?.trim() || 'Av. Marginal Neblina, Neblina Shopping, 2º andar';
+          const isOnline = String(appointment.type || '').toLowerCase().includes('online');
+          const roomName = appointment.rooms?.name ? ` — ${appointment.rooms.name}` : '';
+          const locationText = isOnline
+            ? (appointment.meet_link ? `Online (Google Meet: ${appointment.meet_link})` : 'Online (Videochamada)')
+            : `${clinicAddr}${roomName}`;
           
           if (isConfirm) {
             await supabase
@@ -100,12 +107,12 @@ serve(async (req) => {
 
             console.log(`[CONFIRM] Appointment ${appointment.id} marked as confirmed.`);
 
-            const msgPatient = `Que ótimo, ${patient.name}! 🌟 Seu agendamento para o dia ${dateStr} às ${time} com o(a) terapeuta ${appointment.therapists?.name || 'seu terapeuta'} está *confirmado*! Te aguardamos. 💚`;
+            const msgPatient = `Que ótimo, ${patient.name}! 🌟 Seu agendamento com o(a) terapeuta ${appointment.therapists?.name || 'seu terapeuta'} está *confirmado*!\n\n📅 *Data:* ${dateStr}\n⏰ *Horário:* ${time}\n📍 *Local:* ${locationText}\n\nTe aguardamos. 💚`;
             await sendMessage(remoteJid, msgPatient);
 
             if (appointment.therapists?.phone) {
               const therapistJid = formatToRemoteJid(appointment.therapists.phone);
-              const msgTherapist = `Olá, ${appointment.therapists.name}! 📅 O(A) paciente *${patient.name}* confirmou presença para a sessão de ${dateStr} às ${time}.`;
+              const msgTherapist = `Olá, ${appointment.therapists.name}! 📅 O(A) paciente *${patient.name}* confirmou presença.\n\n📅 *Data:* ${dateStr}\n⏰ *Horário:* ${time}\n📍 *Local:* ${locationText}`;
               await sendMessage(therapistJid, msgTherapist);
             }
 
@@ -118,12 +125,12 @@ serve(async (req) => {
 
             console.log(`[CANCEL] Appointment ${appointment.id} marked as cancelled.`);
 
-            const msgPatient = `Entendido, ${patient.name}. 🗓️ Seu agendamento para o dia ${dateStr} às ${time} foi *cancelado* no sistema. Se precisar reagendar, entre em contato com a nossa recepção.`;
+            const msgPatient = `Entendido, ${patient.name}. 🗓️ Seu agendamento para o dia ${dateStr} às ${time} (${locationText}) foi *cancelado* no sistema. Se precisar reagendar, entre em contato com a nossa recepção.`;
             await sendMessage(remoteJid, msgPatient);
 
             if (appointment.therapists?.phone) {
               const therapistJid = formatToRemoteJid(appointment.therapists.phone);
-              const msgTherapist = `Atenção, ${appointment.therapists.name}: ⚠️ O(A) paciente *${patient.name}* cancelou a presença para a sessão de ${dateStr} às ${time}. A vaga foi liberada no sistema.`;
+              const msgTherapist = `Atenção, ${appointment.therapists.name}: ⚠️ O(A) paciente *${patient.name}* cancelou a presença para a sessão de ${dateStr} às ${time} (${locationText}). A vaga foi liberada no sistema.`;
               await sendMessage(therapistJid, msgTherapist);
             }
 

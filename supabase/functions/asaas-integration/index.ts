@@ -407,12 +407,54 @@ serve(async (req) => {
               for (const pkg of activatedPackages) {
                 const { data: service } = await supabase.from('services').select('*').eq('id', pkg.service_id).single();
                 if (service && service.type === 'pacote') {
-                  const { data: contractSetts } = await supabase.from('settings').select('value').eq('key', 'contract_template').single();
-                  let tpl = contractSetts?.value || 'Contrato Tzion — Paciente: {{nome_paciente}}, Data: {{data_atual}}.';
+                  const { data: contractSetts } = await supabase.from('settings').select('value').eq('key', 'contract_template').maybeSingle();
+                  let tpl = contractSetts?.value || '';
+
+                  // Therapist data
+                  let therapistName = 'Marcos Dany Teixeira Magalhães';
+                  let therapistReg = 'CRTH-BR 6793';
+                  if (patient.therapist_id) {
+                    const { data: th } = await supabase.from('users').select('name, professional_registration').eq('id', patient.therapist_id).maybeSingle();
+                    if (th?.name) therapistName = th.name;
+                    if (th?.professional_registration) therapistReg = th.professional_registration;
+                  }
+
+                  const totalSessions = Number(pkg.total_sessions || service.sessions || 8);
+                  const priceVal = Number(pkg.price || service.price || updatedPayment.amount || 0);
+                  const priceFormatted = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(priceVal);
+                  const contractingName = patient.guardian_name?.trim() || patient.name || '____________________';
+                  const contractingCpf = (patient.guardian_name?.trim() ? (patient.guardian_cpf || patient.cpf) : patient.cpf)?.trim() || '____________________';
+                  const todayFormatted = new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+                  const clinicAddress = 'Av. Marginal Neblina, Neblina Shopping, 2º andar - Araguaína - TO';
+
+                  if (!tpl) {
+                    tpl = `TERMO DE COMPROMISSO DE ATENDIMENTO TERAPÊUTICO\n\nInteragente: {{nome_paciente}}\nResponsável: {{responsavel_nome}}\n\n1. Das partes: TZION TERAPIAS INTEGRATIVAS e {{nome_contratante}}, CPF {{cpf_contratante}}.\n2. Atendimento: Terapeuta {{nome_terapeuta}} (Registro: {{registro_terapeuta}}) para {{nome_terapia}}.\n6. Honorários: {{quantidade_sessoes}} sessões no valor total de {{valor_total}}.\n\nAraguaína - TO, {{data_atual}}`;
+                  }
+
+                  // Substituição completa e flexível
                   tpl = tpl
-                    .replace(/\{\{nome_paciente\}\}/g, patient.name || '')
-                    .replace(/\{\{cpf_paciente\}\}/g, patient.cpf || '')
-                    .replace(/\{\{data_atual\}\}/g, new Date().toLocaleDateString('pt-BR'));
+                    .replace(/com\s+atendimento\s+[àa]\s+Rua\s+Princesa\s+Isabel[^\n;.]*/gi, `com atendimento na ${clinicAddress}`)
+                    .replace(/Rua\s+Princesa\s+Isabel[,\s]+Qd\s+V\s+Lt-01[,\s]+segundo\s+andar\s*-\s*Setor\s+Santa\s+Helena[,\s]+em\s+Aragua[íi]na\s+TO/gi, clinicAddress)
+                    .replace(/(Sr\(a\)\s*\*{0,2}\{\{nome_contratante\}\}\*{0,2}[^,]*,\s*inscrito\(a\)\s+no\s+CPF\s+sob\s+o\s+n[úu]mero\s*\*{0,2})\{\{cpf_paciente\}\}/gi, '$1{{cpf_contratante}}')
+                    .replace(/\{\{\s*nome_paciente\s*\}\}/gi, patient.name || '')
+                    .replace(/\{\{\s*interagente\s*\}\}/gi, patient.name || '')
+                    .replace(/\{\{\s*nome\s*\}\}/gi, patient.name || '')
+                    .replace(/\{\{\s*cpf_paciente\s*\}\}/gi, patient.cpf || '')
+                    .replace(/\{\{\s*cpf\s*\}\}/gi, patient.cpf || '')
+                    .replace(/\{\{\s*nome_contratante\s*\}\}/gi, contractingName)
+                    .replace(/\{\{\s*cpf_contratante\s*\}\}/gi, contractingCpf)
+                    .replace(/\{\{\s*responsavel_nome\s*\}\}/gi, contractingName)
+                    .replace(/\{\{\s*nome_responsavel\s*\}\}/gi, contractingName)
+                    .replace(/\{\{\s*responsavel_cpf\s*\}\}/gi, patient.guardian_cpf || patient.cpf || '')
+                    .replace(/\{\{\s*nome_terapeuta\s*\}\}/gi, therapistName)
+                    .replace(/\{\{\s*registro_terapeuta\s*\}\}/gi, therapistReg)
+                    .replace(/\{\{\s*nome_terapia\s*\}\}/gi, service.name || 'Terapias Integrativas')
+                    .replace(/\{\{\s*quantidade_sessoes\s*\}\}/gi, String(totalSessions))
+                    .replace(/\{\{\s*extensao_sessoes\s*\}\}/gi, '0')
+                    .replace(/\{\{\s*valor_total\s*\}\}/gi, priceFormatted)
+                    .replace(/\{\{\s*data_atual\s*\}\}/gi, todayFormatted)
+                    .replace(/\{\{\s*data\s*\}\}/gi, todayFormatted)
+                    .replace(/\{\{\s*endereco_clinica\s*\}\}/gi, clinicAddress);
 
                   const { data: contract } = await supabase.from('patient_contracts').insert({
                     patient_id: patient.id,

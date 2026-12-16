@@ -10,8 +10,16 @@ import { supabase } from '@/src/lib/supabase';
 import { sendWhatsAppMessage } from '@/src/lib/whatsapp';
 import { getSystemBaseUrl } from '@/src/utils/systemUrl';
 import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE } from '@/src/lib/contract';
+import ClinicalEvaluationModal from './ClinicalEvaluationModal';
 import ErrorBoundary from '@/src/components/ErrorBoundary';
 import { useAuth } from '@/src/contexts/AuthContext';
+import {
+  DEFAULT_ANAMNESIS_FIELDS,
+  extractPart1Responses,
+  hasPart1Filled,
+  hasPart2Filled,
+  pickPatientAnamnesisTemplate
+} from '@/src/utils/anamnesisDefaults';
 
 interface PatientProfileModalProps {
   patient: any;
@@ -37,6 +45,7 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
   const [anamnesisComplaint, setAnamnesisComplaint] = useState('');
   const [savingAnamnesis, setSavingAnamnesis] = useState(false);
   const [anamnesisSaved, setAnamnesisSaved] = useState(false);
+  const [showEvaluationModal, setShowEvaluationModal] = useState(false);
 
   // New Note State
   const [newNoteText, setNewNoteText] = useState('');
@@ -103,31 +112,32 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
 
       if (anaData) {
         setAnamnesisData(anaData);
-        setAnamnesisResponses(anaData.responses || {});
+        setAnamnesisResponses(extractPart1Responses(anaData.responses));
         setAnamnesisComplaint(anaData.complaint || '');
         if (anaData.template_id) {
           try {
             const { data: tmpl } = await supabase.from('clinical_templates').select('*').eq('id', anaData.template_id).maybeSingle();
-            if (tmpl) setAnamnesisTemplate(tmpl);
+            if (tmpl && !String(tmpl.title || '').toLowerCase().includes('avaliação clínica')) {
+              setAnamnesisTemplate(tmpl);
+            }
           } catch (tErr) {
             console.warn('[PATIENT PROFILE] Erro ao carregar template da anamnese:', tErr);
           }
         }
       }
-      if (!anaData?.template_id) {
-        try {
-          const { data: activeTmpls } = await supabase
-            .from('clinical_templates')
-            .select('*')
-            .eq('category', 'anamnesis')
-            .eq('active', true)
-            .order('created_at', { ascending: false });
-          if (activeTmpls && activeTmpls.length > 0) {
-            setAnamnesisTemplate(activeTmpls[0]);
-          }
-        } catch (tErr) {
-          console.warn('[PATIENT PROFILE] Erro ao buscar templates ativos de anamnese:', tErr);
+      try {
+        const { data: activeTmpls } = await supabase
+          .from('clinical_templates')
+          .select('*')
+          .eq('category', 'anamnesis')
+          .eq('active', true)
+          .order('created_at', { ascending: false });
+        const picked = pickPatientAnamnesisTemplate(activeTmpls);
+        if (picked) {
+          setAnamnesisTemplate((prev: any) => prev || picked);
         }
+      } catch (tErr) {
+        console.warn('[PATIENT PROFILE] Erro ao buscar templates ativos de anamnese:', tErr);
       }
 
       // Normalize events for the timeline
@@ -359,14 +369,26 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
     if (!patient?.id) return;
     try {
       setSavingAnamnesis(true);
+      const { data: existing } = await supabase
+        .from('patient_anamnesis')
+        .select('id, responses')
+        .eq('patient_id', patient.id)
+        .maybeSingle();
+
+      const mergedResponses = {
+        ...(existing?.responses && typeof existing.responses === 'object' ? existing.responses : {}),
+        ...extractPart1Responses(anamnesisResponses),
+      };
+
       const payload: any = {
         patient_id: patient.id,
         template_id: anamnesisTemplate?.id || null,
-        responses: anamnesisResponses,
-        complaint: anamnesisComplaint
+        responses: mergedResponses,
+        complaint: anamnesisComplaint,
+        updated_at: new Date().toISOString()
       };
-      if (anamnesisData?.id) {
-        const { error } = await supabase.from('patient_anamnesis').update(payload).eq('id', anamnesisData.id);
+      if (existing?.id) {
+        const { error } = await supabase.from('patient_anamnesis').update(payload).eq('id', existing.id);
         if (error) throw error;
       } else {
         const { error } = await supabase.from('patient_anamnesis').insert([payload]);
@@ -554,137 +576,211 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
                     )}
 
                         {activeTab === 'anamnesis' && (
-                            <div className="space-y-8 animate-in fade-in duration-300">
-                                <div className="bg-white p-6 sm:p-8 rounded-[2rem] border border-slate-100 shadow-sm space-y-6">
-                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
-                                        <div className="flex items-center gap-3">
-                                            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-2xl shadow-sm">
-                                                <ClipboardList className="w-6 h-6" />
+                            <div className="space-y-6 animate-in fade-in duration-300">
+                                {/* CARD 2ª PARTE: ENTREVISTA PESSOAL DO TERAPEUTA */}
+                                <div className="bg-gradient-to-br from-indigo-50/90 via-white to-violet-50/70 p-6 sm:p-8 rounded-[2rem] border border-indigo-200/80 shadow-sm space-y-4">
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                                        <div className="flex items-start gap-3">
+                                            <div className="p-3 bg-indigo-600 text-white rounded-2xl shadow-md shadow-indigo-200 shrink-0">
+                                                <Sparkles className="w-6 h-6" />
                                             </div>
                                             <div>
-                                                <h4 className="text-xl font-black text-slate-900 tracking-tight">Ficha Clínica de Anamnese</h4>
-                                                <p className="text-xs text-slate-500 font-medium">
-                                                    {anamnesisData?.created_at 
-                                                      ? `Preenchida em ${new Date(anamnesisData.created_at).toLocaleDateString('pt-BR')} às ${new Date(anamnesisData.created_at).toLocaleTimeString('pt-BR', {hour: '2-digit', minute:'2-digit'})}` 
-                                                      : 'Ficha disponível para consulta e registro clínico'}
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <h4 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight">2ª Parte — Entrevista Pessoal (Terapeuta)</h4>
+                                                    <span className={cn(
+                                                        "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider",
+                                                        hasPart2Filled(anamnesisData)
+                                                            ? "bg-emerald-100 text-emerald-700"
+                                                            : "bg-amber-100 text-amber-700"
+                                                    )}>
+                                                        {hasPart2Filled(anamnesisData) ? 'Preenchida' : 'Aguardando Entrevista'}
+                                                    </span>
+                                                </div>
+                                                <p className="text-xs text-slate-600 font-medium mt-1">
+                                                    Complemento clínico preenchido pelo profissional em entrevista pessoal com o paciente (Linha do Tempo, Barômetro, Anamnese Clínica, HTP, Demanda e Programa).
                                                 </p>
                                             </div>
                                         </div>
                                         <button
                                             type="button"
-                                            onClick={handleSaveAnamnesis}
-                                            disabled={savingAnamnesis}
-                                            className={cn(
-                                                "px-6 py-3 rounded-2xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer active:scale-95",
-                                                anamnesisSaved 
-                                                  ? "bg-emerald-600 text-white shadow-emerald-200" 
-                                                  : "bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-100"
-                                            )}
+                                            onClick={() => setShowEvaluationModal(true)}
+                                            className="px-5 py-3 rounded-2xl text-xs font-black transition-all flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg shadow-indigo-200 cursor-pointer active:scale-95 shrink-0"
                                         >
-                                            {savingAnamnesis ? (
-                                                <Loader2 className="w-4 h-4 animate-spin" />
-                                            ) : anamnesisSaved ? (
-                                                <CheckCircle2 className="w-4 h-4 text-white" />
-                                            ) : (
-                                                <FileText className="w-4 h-4" />
-                                            )}
-                                            <span>{anamnesisSaved ? 'Anamnese Salva!' : 'Salvar Alterações'}</span>
+                                            <Sparkles className="w-4 h-4" />
+                                            <span>{hasPart2Filled(anamnesisData) ? 'Editar 2ª Parte (Entrevista)' : 'Preencher 2ª Parte (Entrevista)'}</span>
                                         </button>
+                                    </div>
+
+                                    {hasPart2Filled(anamnesisData) && anamnesisData?.responses?.clinical_evaluation && (
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-indigo-100">
+                                            {anamnesisData.responses.clinical_evaluation.defined_demand && (
+                                                <div className="p-3.5 bg-white/90 rounded-2xl border border-indigo-100">
+                                                    <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest mb-1">Demanda Definida</p>
+                                                    <p className="text-xs font-semibold text-slate-700 line-clamp-3 whitespace-pre-wrap">{anamnesisData.responses.clinical_evaluation.defined_demand}</p>
+                                                </div>
+                                            )}
+                                            {anamnesisData.responses.clinical_evaluation.therapeutic_program && (
+                                                <div className="p-3.5 bg-white/90 rounded-2xl border border-emerald-100">
+                                                    <p className="text-[10px] font-black text-emerald-700 uppercase tracking-widest mb-1">Programa Terapêutico</p>
+                                                    <p className="text-xs font-semibold text-slate-700 line-clamp-3 whitespace-pre-wrap">{anamnesisData.responses.clinical_evaluation.therapeutic_program}</p>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* CARD 1ª PARTE: FICHA INICIAL DO PACIENTE */}
+                                <div className="bg-white p-6 sm:p-8 rounded-[2rem] border border-slate-100 shadow-sm space-y-6">
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
+                                        <div className="flex items-center gap-3">
+                                            <div className="p-3 bg-slate-100 text-slate-600 rounded-2xl shadow-sm">
+                                                <ClipboardList className="w-6 h-6" />
+                                            </div>
+                                            <div>
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <h4 className="text-xl font-black text-slate-900 tracking-tight">1ª Parte — Ficha Inicial do Paciente</h4>
+                                                    <span className={cn(
+                                                        "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider",
+                                                        hasPart1Filled(anamnesisData) ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-100 text-slate-500"
+                                                    )}>
+                                                        {hasPart1Filled(anamnesisData) ? 'Enviada pelo Paciente' : 'Pendente'}
+                                                    </span>
+                                                </div>
+                                                <p className="text-xs text-slate-500 font-medium mt-0.5">
+                                                    Triagem inicial preenchida pelo paciente via link (não conta como entrevista clínica).
+                                                    {anamnesisData?.created_at && ` Registro em ${new Date(anamnesisData.created_at).toLocaleDateString('pt-BR')}.`}
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2.5">
+                                            <button
+                                                type="button"
+                                                onClick={handleSaveAnamnesis}
+                                                disabled={savingAnamnesis}
+                                                className={cn(
+                                                    "px-6 py-3 rounded-2xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer active:scale-95",
+                                                    anamnesisSaved 
+                                                      ? "bg-emerald-600 text-white shadow-emerald-200" 
+                                                      : "bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-100"
+                                                )}
+                                            >
+                                                {savingAnamnesis ? (
+                                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                                ) : anamnesisSaved ? (
+                                                    <CheckCircle2 className="w-4 h-4 text-white" />
+                                                ) : (
+                                                    <FileText className="w-4 h-4" />
+                                                )}
+                                                <span>{anamnesisSaved ? '1ª Parte Salva!' : 'Salvar 1ª Parte'}</span>
+                                            </button>
+                                        </div>
                                     </div>
 
                                     {/* Queixa Principal */}
                                     <div className="space-y-2">
                                         <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">
-                                            Queixa Principal & Motivo da Consulta
+                                            Queixa Principal & Motivo da Consulta (1ª Parte)
                                         </label>
                                         <textarea
                                             value={anamnesisComplaint}
                                             onChange={(e) => setAnamnesisComplaint(e.target.value)}
-                                            placeholder="Descreva as queixas, sintomas, histórico das dores ou relato do paciente..."
+                                            placeholder="Descreva as queixas, sintomas, histórico das dores ou relato inicial..."
                                             rows={4}
                                             className="w-full p-5 bg-slate-50 border border-slate-200 rounded-2xl text-slate-700 font-medium leading-relaxed focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all outline-none text-sm"
                                         />
                                     </div>
 
-                                    {/* Campos do Template Dinâmico */}
-                                    {anamnesisTemplate?.fields && anamnesisTemplate.fields.length > 0 ? (
-                                        <div className="space-y-6 pt-4 border-t border-slate-100">
-                                            {anamnesisTemplate.fields.map((field: any, idx: number) => {
-                                                const val = anamnesisResponses[field.id] !== undefined ? anamnesisResponses[field.id] : '';
-                                                return (
-                                                    <div key={field.id} className="space-y-2">
-                                                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1 flex items-center gap-2">
-                                                            <span className="w-5 h-5 rounded-lg bg-indigo-50 text-indigo-600 font-extrabold flex items-center justify-center text-[9px]">{idx + 1}</span>
-                                                            {field.label} {field.required && <span className="text-rose-500">*</span>}
-                                                        </label>
-                                                        {field.type === 'textarea' ? (
-                                                            <textarea
-                                                                value={val}
-                                                                onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
-                                                                className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none min-h-[90px] focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all font-medium text-slate-700 text-sm"
-                                                                placeholder="Digite a resposta ou observação..."
-                                                            />
-                                                        ) : field.type === 'select' ? (
-                                                            <select
-                                                                value={val}
-                                                                onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
-                                                                className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-sm appearance-none cursor-pointer"
-                                                            >
-                                                                <option value="">Selecione...</option>
-                                                                {field.options && field.options.map((opt: string, i: number) => (
-                                                                    <option key={i} value={opt}>{opt}</option>
-                                                                ))}
-                                                            </select>
-                                                        ) : field.type === 'yesno' ? (
-                                                            <div className="flex gap-2">
-                                                                {['Sim', 'Não'].map(opt => (
-                                                                    <button
-                                                                        key={opt}
-                                                                        type="button"
-                                                                        onClick={() => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: opt })}
-                                                                        className={cn(
-                                                                            "px-6 py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer",
-                                                                            val === opt
-                                                                                ? opt === 'Sim' ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-700 text-white border-slate-700"
-                                                                                : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
-                                                                        )}
-                                                                    >
-                                                                        {opt}
-                                                                    </button>
-                                                                ))}
-                                                            </div>
-                                                        ) : (
-                                                            <input
-                                                                type="text"
-                                                                value={val}
-                                                                onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
-                                                                className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-sm"
-                                                                placeholder="Resposta..."
-                                                            />
-                                                        )}
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    ) : (
-                                        <div className="space-y-4 pt-4 border-t border-slate-100">
-                                            {/* Campos padrão de histórico quando sem template */}
-                                            {Object.entries(anamnesisResponses).length > 0 ? (
-                                                <div className="space-y-4">
-                                                    {Object.entries(anamnesisResponses).map(([k, v]: [string, any], i) => (
-                                                        <div key={k} className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-1">
-                                                            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{k}</p>
-                                                            <p className="text-sm font-semibold text-slate-800">{String(v || '(Em branco)')}</p>
+                                    {/* Campos do Template Dinâmico da 1ª Parte */}
+                                    {(() => {
+                                        const part1Fields = anamnesisTemplate?.fields && anamnesisTemplate.fields.length > 0
+                                            ? anamnesisTemplate.fields
+                                            : DEFAULT_ANAMNESIS_FIELDS;
+                                        return (
+                                            <div className="space-y-6 pt-4 border-t border-slate-100">
+                                                {part1Fields.map((field: any, idx: number) => {
+                                                    const val = anamnesisResponses[field.id] !== undefined ? anamnesisResponses[field.id] : '';
+                                                    return (
+                                                        <div key={field.id} className="space-y-2">
+                                                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1 flex items-center gap-2">
+                                                                <span className="w-5 h-5 rounded-lg bg-indigo-50 text-indigo-600 font-extrabold flex items-center justify-center text-[9px]">{idx + 1}</span>
+                                                                {field.label} {field.required && <span className="text-rose-500">*</span>}
+                                                            </label>
+                                                            {field.type === 'textarea' ? (
+                                                                <textarea
+                                                                    value={val}
+                                                                    onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
+                                                                    className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl outline-none min-h-[90px] focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all font-medium text-slate-700 text-sm"
+                                                                    placeholder="Digite a resposta ou observação..."
+                                                                />
+                                                            ) : field.type === 'date' ? (
+                                                                <input
+                                                                    type="date"
+                                                                    value={val}
+                                                                    onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
+                                                                    className="px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-sm"
+                                                                />
+                                                            ) : field.type === 'select' ? (
+                                                                <select
+                                                                    value={val}
+                                                                    onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
+                                                                    className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-sm appearance-none cursor-pointer"
+                                                                >
+                                                                    <option value="">Selecione...</option>
+                                                                    {field.options && field.options.map((opt: string, i: number) => (
+                                                                        <option key={i} value={opt}>{opt}</option>
+                                                                    ))}
+                                                                </select>
+                                                            ) : field.type === 'yesno' ? (
+                                                                <div className="flex gap-2">
+                                                                    {['Sim', 'Não'].map(opt => (
+                                                                        <button
+                                                                            key={opt}
+                                                                            type="button"
+                                                                            onClick={() => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: opt })}
+                                                                            className={cn(
+                                                                                "px-6 py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                                                                val === opt
+                                                                                    ? opt === 'Sim' ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-700 text-white border-slate-700"
+                                                                                    : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                                                                            )}
+                                                                        >
+                                                                            {opt}
+                                                                        </button>
+                                                                    ))}
+                                                                </div>
+                                                            ) : field.type === 'scale' ? (
+                                                                <div className="flex flex-wrap gap-1.5">
+                                                                    {Array.from({ length: 11 }, (_, i) => (
+                                                                        <button
+                                                                            key={i}
+                                                                            type="button"
+                                                                            onClick={() => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: i })}
+                                                                            className={cn(
+                                                                                "w-9 h-9 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                                                                val === i
+                                                                                    ? "bg-indigo-600 text-white border-indigo-600 shadow-sm"
+                                                                                    : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                                                                            )}
+                                                                        >
+                                                                            {i}
+                                                                        </button>
+                                                                    ))}
+                                                                </div>
+                                                            ) : (
+                                                                <input
+                                                                    type="text"
+                                                                    value={val}
+                                                                    onChange={(e) => setAnamnesisResponses({ ...anamnesisResponses, [field.id]: e.target.value })}
+                                                                    className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none font-bold text-slate-700 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all text-sm"
+                                                                    placeholder="Resposta..."
+                                                                />
+                                                            )}
                                                         </div>
-                                                    ))}
-                                                </div>
-                                            ) : (
-                                                <div className="text-center py-8 text-slate-400 text-sm font-medium">
-                                                    Nenhum questionário respondido previamente. Use o campo de Queixa Principal acima para registrar as observações da consulta.
-                                                </div>
-                                            )}
-                                        </div>
-                                    )}
+                                                    );
+                                                })}
+                                            </div>
+                                        );
+                                    })()}
                                 </div>
                             </div>
                         )}
@@ -969,6 +1065,19 @@ function PatientProfileModalContent({ patient, onClose }: PatientProfileModalPro
                 )}
             </div>
         </div>
+
+        {/* Clinical Evaluation Modal */}
+        {showEvaluationModal && (
+          <ClinicalEvaluationModal
+            isOpen={showEvaluationModal}
+            onClose={() => {
+              setShowEvaluationModal(false);
+              fetchPatientData();
+            }}
+            patientId={patient.id}
+            patientName={patient.name || 'Paciente'}
+          />
+        )}
     </div>
   );
 
