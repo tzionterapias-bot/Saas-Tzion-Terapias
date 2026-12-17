@@ -188,6 +188,18 @@ export const evolutionService = {
     }
   },
 
+  async restartInstance(instanceName: string) {
+    try {
+      const response = await authFetch(`${EVOLUTION_API_URL}/restart/${instanceName}`, {
+        method: 'POST'
+      });
+      return await response.json();
+    } catch (error) {
+      console.error('Erro ao reiniciar instância:', error);
+      throw error;
+    }
+  },
+
   /**
    * Envia uma mensagem de texto simples
    */

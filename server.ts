@@ -617,6 +617,31 @@ async function startServer() {
     }
   });
 
+  app.post("/api/whatsapp/restart/:instanceName", requireStaffAuth, async (req, res) => {
+    try {
+      const { instanceName } = req.params;
+      const config = await getEvolutionConfig();
+
+      const response = await fetch(`${config.apiUrl}/instance/restart/${instanceName}`, {
+        method: 'POST',
+        headers: { 'apikey': config.apiKey }
+      });
+
+      const text = await response.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch (e) {
+        data = { message: text };
+      }
+
+      res.status(response.status).json(data);
+    } catch (err: any) {
+      console.error("Error restarting instance:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post("/api/whatsapp/sendText/:instanceName", requireStaffAuth, async (req, res) => {
     try {
       const { instanceName } = req.params;
@@ -1341,6 +1366,324 @@ async function startServer() {
       console.error("[PUBLIC CONTRACT SIGN] Erro:", err);
       return res.status(500).json({ error: "Erro interno ao assinar contrato." });
     }
+  });
+
+  // --- REMOTE MCP ENDPOINT (CLAUDE / AI CONNECTORS) ---
+  const MCP_REMOTE_TOOLS = [
+    {
+      name: 'whatsapp_instance_status',
+      description: 'Verifica o estado de conexão da instância WhatsApp na Evolution API e o motivo da última desconexão.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          instanceName: { type: 'string', description: 'Nome da instância (padrão: tzion)' }
+        }
+      }
+    },
+    {
+      name: 'whatsapp_get_qrcode',
+      description: 'Solicita um novo QR Code / pairingCode na Evolution API para reconectar a instância do WhatsApp.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          instanceName: { type: 'string', description: 'Nome da instância (padrão: tzion)' }
+        }
+      }
+    },
+    {
+      name: 'whatsapp_restart_instance',
+      description: 'Reinicia apenas a instância especificada na Evolution API (sem afetar outras instâncias do servidor).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          instanceName: { type: 'string', description: 'Nome da instância (padrão: tzion)' }
+        }
+      }
+    },
+    {
+      name: 'whatsapp_send_message',
+      description: 'Envia uma mensagem de texto pelo WhatsApp através da Evolution API.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          phone: { type: 'string', description: 'Telefone com DDD (ex: 63999999999)' },
+          message: { type: 'string', description: 'Texto da mensagem' },
+          instanceName: { type: 'string', description: 'Nome da instância (padrão: tzion)' }
+        },
+        required: ['phone', 'message']
+      }
+    },
+    {
+      name: 'tzion_list_appointments',
+      description: 'Lista agendamentos e locações de sala do sistema Tzion por data ou intervalo de datas.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          start_date: { type: 'string', description: 'Data inicial YYYY-MM-DD' },
+          end_date: { type: 'string', description: 'Data final YYYY-MM-DD (opcional)' },
+          status: { type: 'string', description: 'scheduled, arrived, completed ou cancelled' }
+        },
+        required: ['start_date']
+      }
+    },
+    {
+      name: 'tzion_search_patients',
+      description: 'Busca pacientes por nome ou telefone no Supabase e retorna seus pacotes ativos.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Nome ou telefone parcial do paciente' },
+          limit: { type: 'integer', description: 'Máximo de resultados (padrão: 10)' }
+        },
+        required: ['query']
+      }
+    },
+    {
+      name: 'tzion_list_contracts',
+      description: 'Lista contratos de pacientes (pendentes ou assinados).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          patient_id: { type: 'string', description: 'UUID do paciente (opcional)' },
+          status: { type: 'string', enum: ['pending', 'signed'], description: 'Filtrar por status' },
+          limit: { type: 'integer', description: 'Limite (padrão: 20)' }
+        }
+      }
+    },
+    {
+      name: 'tzion_check_whatsapp_queues',
+      description: 'Verifica campanhas em execução/agendadas, logs pendentes e pesquisas NPS pendentes.',
+      inputSchema: {
+        type: 'object',
+        properties: {}
+      }
+    }
+  ];
+
+  async function verifyMcpToken(req: any): Promise<boolean> {
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const customToken = String(req.headers['x-mcp-token'] || '').trim();
+    const provided = bearer || customToken;
+    if (!provided) return false;
+
+    if (process.env.MCP_API_TOKEN && provided === process.env.MCP_API_TOKEN) {
+      return true;
+    }
+
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'mcp_config')
+        .maybeSingle();
+      const cfg = data?.value;
+      if (cfg && cfg.enabled !== false && cfg.token && cfg.token === provided) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function executeMcpTool(name: string, args: Record<string, any>) {
+    const jsonRes = (obj: any) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
+    const errRes = (msg: string) => ({ content: [{ type: 'text', text: `Erro: ${msg}` }], isError: true });
+
+    try {
+      if (name === 'whatsapp_instance_status') {
+        const cfg = await getEvolutionConfig();
+        const instName = args.instanceName || cfg.instanceName || 'tzion';
+        const [stateRes, infoRes] = await Promise.all([
+          fetch(`${cfg.apiUrl}/instance/connectionState/${instName}`, { headers: { apikey: cfg.apiKey } }),
+          fetch(`${cfg.apiUrl}/instance/fetchInstances?instanceName=${encodeURIComponent(instName)}`, { headers: { apikey: cfg.apiKey } })
+        ]);
+        const stateData = await stateRes.json().catch(() => ({}));
+        const infoList = await infoRes.json().catch(() => []);
+        const inst = Array.isArray(infoList) ? infoList[0] : infoList;
+        return jsonRes({
+          instance: instName,
+          connectionState: stateData?.instance?.state || inst?.connectionStatus || 'unknown',
+          ownerJid: inst?.ownerJid || null,
+          profileName: inst?.profileName || null,
+          disconnectionReasonCode: inst?.disconnectionReasonCode || null,
+          disconnectionAt: inst?.disconnectionAt || null,
+          disconnectionObject: inst?.disconnectionObject || null,
+          counts: inst?._count || null
+        });
+      }
+
+      if (name === 'whatsapp_get_qrcode') {
+        const cfg = await getEvolutionConfig();
+        const instName = args.instanceName || cfg.instanceName || 'tzion';
+        const res = await fetch(`${cfg.apiUrl}/instance/connect/${instName}`, { headers: { apikey: cfg.apiKey } });
+        const data = await res.json().catch(() => ({}));
+        return jsonRes({ status: res.status, instance: instName, data });
+      }
+
+      if (name === 'whatsapp_restart_instance') {
+        const cfg = await getEvolutionConfig();
+        const instName = args.instanceName || cfg.instanceName || 'tzion';
+        const res = await fetch(`${cfg.apiUrl}/instance/restart/${instName}`, {
+          method: 'POST',
+          headers: { apikey: cfg.apiKey }
+        });
+        const data = await res.json().catch(() => ({}));
+        return jsonRes({ status: res.status, instance: instName, data });
+      }
+
+      if (name === 'whatsapp_send_message') {
+        const cfg = await getEvolutionConfig();
+        const instName = args.instanceName || cfg.instanceName || 'tzion';
+        const clean = String(args.phone || '').replace(/\D/g, '').replace(/^0+/, '');
+        if (!clean || !args.message) return errRes('phone e message são obrigatórios.');
+        const waNumber = clean.startsWith('55') ? clean : `55${clean}`;
+        const res = await fetch(`${cfg.apiUrl}/message/sendText/${instName}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', apikey: cfg.apiKey },
+          body: JSON.stringify({ number: waNumber, text: String(args.message) })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return errRes(`Evolution API ${res.status}: ${JSON.stringify(data)}`);
+        return jsonRes({ sent: true, to: waNumber, instance: instName, response: data });
+      }
+
+      if (name === 'tzion_list_appointments') {
+        const startDate = String(args.start_date || '').trim();
+        if (!startDate) return errRes('start_date é obrigatório.');
+        const endDate = String(args.end_date || startDate).trim();
+        let query = supabase
+          .from('appointments')
+          .select('id, start_time, end_time, type, status, session_category, session_number, is_room_rental, renter_name, renter_phone, package_id, patients(id, name, phone), therapists(id, name), rooms(id, name)')
+          .gte('start_time', `${startDate}T00:00:00-03:00`)
+          .lte('start_time', `${endDate}T23:59:59-03:00`)
+          .order('start_time', { ascending: true });
+        if (args.status) query = query.eq('status', String(args.status));
+        const { data, error } = await query;
+        if (error) return errRes(error.message);
+        return jsonRes({ count: (data || []).length, appointments: data || [] });
+      }
+
+      if (name === 'tzion_search_patients') {
+        const term = String(args.query || '').trim();
+        if (!term) return errRes('query é obrigatório.');
+        const limit = Math.min(30, Math.max(1, Number(args.limit) || 10));
+        const { data, error } = await supabase
+          .from('patients')
+          .select('id, name, phone, cpf, status, therapist_id, patient_packages(id, status, total_sessions, used_sessions, services(name))')
+          .or(`name.ilike.%${term}%,phone.ilike.%${term}%`)
+          .order('created_at', { ascending: false })
+          .limit(limit);
+        if (error) return errRes(error.message);
+        return jsonRes({ count: (data || []).length, patients: data || [] });
+      }
+
+      if (name === 'tzion_list_contracts') {
+        const limit = Math.min(50, Math.max(1, Number(args.limit) || 20));
+        let query = supabase
+          .from('patient_contracts')
+          .select('id, patient_id, status, created_at, signed_at, signature_ip, patients(name, phone)')
+          .order('created_at', { ascending: false })
+          .limit(limit);
+        if (args.patient_id) query = query.eq('patient_id', String(args.patient_id));
+        if (args.status) query = query.eq('status', String(args.status));
+        const { data, error } = await query;
+        if (error) return errRes(error.message);
+        return jsonRes({ count: (data || []).length, contracts: data || [] });
+      }
+
+      if (name === 'tzion_check_whatsapp_queues') {
+        const [campaignsRes, pendingLogsRes, npsRes] = await Promise.all([
+          supabase
+            .from('campaigns')
+            .select('id, name, status, is_locked, scheduled_at, created_at')
+            .or('status.in.(running,scheduled),is_locked.eq.true'),
+          supabase.from('campaign_logs').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+          supabase.from('appointments').select('id', { count: 'exact', head: true }).eq('status', 'completed').eq('nps_sent', false)
+        ]);
+        return jsonRes({
+          active_or_locked_campaigns: campaignsRes.data || [],
+          pending_campaign_logs_count: pendingLogsRes.count ?? 0,
+          pending_nps_surveys_count: npsRes.count ?? 0
+        });
+      }
+
+      return errRes(`Ferramenta desconhecida: ${name}`);
+    } catch (err: any) {
+      return errRes(err.message || 'Erro interno ao executar ferramenta MCP.');
+    }
+  }
+
+  app.options("/api/mcp", (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token');
+    res.status(204).end();
+  });
+
+  app.get("/api/mcp", (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.json({
+      name: 'tzion-terapias-remote',
+      version: '1.0.0',
+      protocol: 'mcp-jsonrpc-2.0',
+      status: 'ready',
+      auth: 'Bearer token required on POST /api/mcp'
+    });
+  });
+
+  app.post("/api/mcp", async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token');
+
+    const authorized = await verifyMcpToken(req);
+    if (!authorized) {
+      return res.status(401).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32001, message: 'Unauthorized: Token MCP inválido ou ausente.' }
+      });
+    }
+
+    const { id = null, method, params = {} } = req.body || {};
+
+    if (method === 'initialize') {
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'tzion-terapias-remote', version: '1.0.0' }
+        }
+      });
+    }
+
+    if (method === 'notifications/initialized') {
+      return res.status(202).end();
+    }
+
+    if (method === 'ping') {
+      return res.json({ jsonrpc: '2.0', id, result: {} });
+    }
+
+    if (method === 'tools/list') {
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: { tools: MCP_REMOTE_TOOLS }
+      });
+    }
+
+    if (method === 'tools/call') {
+      const result = await executeMcpTool(String(params.name || ''), params.arguments || {});
+      return res.json({ jsonrpc: '2.0', id, result });
+    }
+
+    return res.status(400).json({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    });
   });
 
   // --- SECURE CRON ENDPOINTS FOR SERVERLESS DEPLOYMENTS ---

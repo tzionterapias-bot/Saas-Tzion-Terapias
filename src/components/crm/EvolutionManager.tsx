@@ -31,6 +31,9 @@ interface Instance {
   token?: string;
   messageCount?: number;
   aiEnabled?: boolean;
+  disconnectionReasonCode?: number | null;
+  disconnectionAt?: string | null;
+  disconnectionMessage?: string | null;
 }
 
 export default function EvolutionManager() {
@@ -92,6 +95,20 @@ export default function EvolutionManager() {
           const rawPhone = inst.ownerJid || inst.owner || inst.jid || inst.number || inst.profile?.number || '';
           const phone = rawPhone.split('@')[0].split(':')[0];
           
+          // Extrair motivo amigável da última desconexão
+          let disconnectionMessage: string | null = null;
+          if (inst.disconnectionObject) {
+            try {
+              const parsed = typeof inst.disconnectionObject === 'string'
+                ? JSON.parse(inst.disconnectionObject)
+                : inst.disconnectionObject;
+              disconnectionMessage =
+                parsed?.error?.output?.payload?.message ||
+                parsed?.error?.message ||
+                null;
+            } catch (_) {}
+          }
+
           return {
             id: name,
             name: name,
@@ -100,7 +117,10 @@ export default function EvolutionManager() {
             uptime: inst.uptime || 'N/A',
             token: dbData?.instance_token || inst.token || 'Não disponível',
             messageCount: countMap.get(name) || 0,
-            aiEnabled: dbData?.ai_enabled ?? false
+            aiEnabled: dbData?.ai_enabled ?? false,
+            disconnectionReasonCode: inst.disconnectionReasonCode ?? null,
+            disconnectionAt: inst.disconnectionAt ?? null,
+            disconnectionMessage
           };
         });
 
@@ -231,6 +251,20 @@ export default function EvolutionManager() {
     }
   };
 
+  const handleRestart = async (id: string) => {
+    try {
+      setLoading(id);
+      await evolutionService.restartInstance(id);
+      await fetchInstances();
+      handleShowToast('Instância reiniciada! Se necessário, clique em Gerar QR Code.');
+    } catch (error) {
+      console.error('Erro ao reiniciar instância:', error);
+      handleShowToast('Erro ao reiniciar instância. Tente novamente.', 'error');
+    } finally {
+      setLoading(null);
+    }
+  };
+
   const handleToggleAI = async (inst: Instance) => {
     try {
       setLoading(inst.id);
@@ -273,12 +307,12 @@ export default function EvolutionManager() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h3 className="text-xl font-bold text-slate-900">Instâncias WhatsApp</h3>
           <p className="text-sm text-slate-500">Gerencie suas conexões com a Evolution API</p>
         </div>
-        <div className="flex gap-3">
+        <div className="flex items-center gap-3">
           <button 
             onClick={fetchInstances}
             className="p-2 bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200 transition-all"
@@ -300,10 +334,10 @@ export default function EvolutionManager() {
            <p className="text-slate-500 font-medium">Buscando instâncias reais na API...</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
           {instances.map((inst) => (
-            <div key={inst.id} className="bg-white rounded-[2rem] border border-slate-200 p-8 shadow-sm hover:shadow-md transition-all relative overflow-hidden group">
-              <div className="flex items-start justify-between mb-8">
+            <div key={inst.id} className="bg-white rounded-[2rem] border border-slate-200 p-5 sm:p-8 shadow-sm hover:shadow-md transition-all relative overflow-hidden group">
+              <div className="flex flex-wrap items-start justify-between gap-3 mb-6 sm:mb-8">
                 <div className="flex items-center gap-4">
                   <div className={cn(
                     "w-12 h-12 rounded-2xl flex items-center justify-center transition-colors",
@@ -345,6 +379,14 @@ export default function EvolutionManager() {
                     <Settings className="w-4 h-4" />
                   </button>
                   <button 
+                    onClick={() => handleRestart(inst.id)}
+                    disabled={loading === inst.id}
+                    title="Reiniciar Instância"
+                    className="p-2 hover:bg-indigo-50 rounded-xl text-indigo-600 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={cn("w-4 h-4", loading === inst.id && "animate-spin")} />
+                  </button>
+                  <button 
                     onClick={() => handleLogout(inst.id)}
                     title="Desconectar WhatsApp"
                     className={cn(
@@ -377,19 +419,50 @@ export default function EvolutionManager() {
                 </div>
               ) : (
                 <div className="space-y-4">
+                  {(inst.disconnectionReasonCode || inst.disconnectionAt) && (
+                    <div className="p-3.5 bg-amber-50 border border-amber-200/80 rounded-2xl flex items-start gap-2.5 text-xs text-amber-900">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <p className="font-bold">
+                          Motivo da desconexão:{' '}
+                          {inst.disconnectionReasonCode === 401
+                            ? 'Sessão deslogada ou expirada (401)'
+                            : inst.disconnectionReasonCode
+                              ? `Código ${inst.disconnectionReasonCode}`
+                              : 'Sessão encerrada'}
+                          {inst.disconnectionMessage ? ` — ${inst.disconnectionMessage}` : ''}
+                        </p>
+                        {inst.disconnectionAt && (
+                          <p className="text-[11px] text-amber-700 font-medium">
+                            Última queda em {new Date(inst.disconnectionAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <div className="p-6 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200 flex flex-col items-center justify-center gap-3">
                     {loading === inst.id ? (
                       <RefreshCw className="w-12 h-12 text-indigo-500 animate-spin" />
                     ) : (
                       <QrCode className="w-12 h-12 text-slate-300" />
                     )}
-                    <button 
-                      onClick={() => handleGenerateQR(inst)}
-                      disabled={loading === inst.id}
-                      className="px-6 py-2 bg-white border border-slate-200 rounded-xl font-bold text-xs hover:bg-slate-100 transition-all shadow-sm disabled:opacity-50"
-                    >
-                      {loading === inst.id ? 'Gerando...' : 'Gerar QR Code'}
-                    </button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button 
+                        onClick={() => handleRestart(inst.id)}
+                        disabled={loading === inst.id}
+                        className="px-4 py-2 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs hover:bg-indigo-100 transition-all shadow-sm disabled:opacity-50 flex items-center gap-1.5"
+                      >
+                        <RefreshCw className={cn("w-3.5 h-3.5", loading === inst.id && "animate-spin")} />
+                        Reiniciar Instância
+                      </button>
+                      <button 
+                        onClick={() => handleGenerateQR(inst)}
+                        disabled={loading === inst.id}
+                        className="px-6 py-2 bg-white border border-slate-200 rounded-xl font-bold text-xs hover:bg-slate-100 transition-all shadow-sm disabled:opacity-50"
+                      >
+                        {loading === inst.id ? 'Gerando...' : 'Gerar QR Code'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

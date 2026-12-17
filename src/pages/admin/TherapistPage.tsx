@@ -18,6 +18,7 @@ import { sendWhatsAppMessage } from '@/src/lib/whatsapp';
 import { getSystemBaseUrl } from '@/src/utils/systemUrl';
 import { playCheckinChime } from '@/src/lib/soundAlerts';
 import { buildAppointmentLocationText, formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
+import { syncPackageUsage, syncPackageOnSessionCompletion } from '@/src/lib/packages';
 import {
   DEFAULT_ANAMNESIS_FIELDS,
   extractPart1Responses,
@@ -635,6 +636,13 @@ export default function TherapistPage() {
 
       if (error) throw error;
 
+      if (event.package_id && event.status !== 'cancelled') {
+        await syncPackageUsage(event.package_id, {
+          delta: -1,
+          serviceId: event.service_id || null
+        });
+      }
+
       // Busca contatos para enviar avisos
       const { data: patientData } = event.patient_id
         ? await supabase.from('patients').select('phone, name').eq('id', event.patient_id).maybeSingle()
@@ -1006,19 +1014,36 @@ export default function TherapistPage() {
       }
     }
 
+    const requestedCat = (newApp as any).session_category || 'sessao_avulsa';
+    let resolvedPackageId: string | null = (newApp as any).package_id || null;
+    if (!resolvedPackageId && requestedCat === 'sessao_pacote' && newApp.patient_id) {
+      const { data: activePkgs } = await supabase
+        .from('patient_packages')
+        .select('id, used_sessions, total_sessions, created_at')
+        .eq('patient_id', newApp.patient_id)
+        .eq('status', 'active')
+        .order('created_at', { ascending: true });
+      const eligible = (activePkgs || []).find((p: any) => (Number(p.used_sessions) || 0) < (Number(p.total_sessions) || 1));
+      if (eligible?.id) resolvedPackageId = eligible.id;
+    }
+
     const { data: createdAppt, error } = await supabase.from('appointments').insert([{
       patient_id: newApp.patient_id,
       start_time: startTime.toISOString(),
       end_time: endTime,
       type: newApp.type,
       therapist_id: finalTherapistId,
-      room_id: newApp.room_id || null,
+      room_id: newApp.type === 'Online' ? null : (newApp.room_id || null),
+      package_id: resolvedPackageId,
       status: 'scheduled',
-      session_category: (newApp as any).session_category || 'sessao_avulsa',
+      session_category: requestedCat,
       session_number: (newApp as any).session_number || null
     }]).select('id').single();
     
     if (!error && createdAppt) {
+      if (resolvedPackageId) {
+        await syncPackageUsage(resolvedPackageId, { delta: 1 });
+      }
       // Promover paciente para 'Ativo' caso conste como lead
       try {
         await supabase
@@ -1308,7 +1333,15 @@ export default function TherapistPage() {
          }).eq('id', app.id);
          
          if (error) throw error;
-         
+
+         await syncPackageOnSessionCompletion({
+           appointmentId: app.id,
+           patientId: app.patient_id,
+           packageId: app.package_id,
+           serviceId: app.service_id,
+           sessionCategory: app.session_category
+         });
+
          setToastMessage('Sessão finalizada! NPS programado.');
          setTimeout(() => setToastMessage(null), 3500);
          fetchData(); 

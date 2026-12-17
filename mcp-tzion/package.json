@@ -1,0 +1,13 @@
+{
+  "name": "mcp-tzion",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server for Tzion Terapias (Evolution API WhatsApp + Supabase clinical data)",
+  "main": "index.mjs",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@supabase/supabase-js": "^2.49.1",
+    "zod": "^3.24.2"
+  }
+}

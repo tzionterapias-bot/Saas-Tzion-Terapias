@@ -1,4 +1,4 @@
-﻿﻿import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Users, Calendar, Clock, Target, Loader2, Phone, MessageSquare, Plus, ArrowRight, CheckCircle2, User, X,
@@ -10,6 +10,7 @@ import { useAuth } from '@/src/contexts/AuthContext';
 import { playRoomReleasedChime, playCheckinChime } from '@/src/lib/soundAlerts';
 import PatientNotesModal from '@/src/components/patient/PatientNotesModal';
 import { buildAppointmentLocationText, formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
+import { syncPackageUsage } from '@/src/lib/packages';
 import { DoorOpen } from 'lucide-react';
 
 export default function ReceptionView() {
@@ -456,6 +457,13 @@ export default function ReceptionView() {
           .update({ status: 'cancelled' })
           .eq('id', event.id);
         if (error) throw error;
+      }
+
+      if (event.package_id && event.status !== 'cancelled') {
+        await syncPackageUsage(event.package_id, {
+          delta: -1,
+          serviceId: event.service_id || null
+        });
       }
 
       // Notifica n8n

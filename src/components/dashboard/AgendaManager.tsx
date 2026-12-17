@@ -7,6 +7,7 @@ import { useAuth } from '@/src/contexts/AuthContext';
 import { playRoomReleasedChime, playCheckinChime } from '@/src/lib/soundAlerts';
 import PatientNotesModal from '@/src/components/patient/PatientNotesModal';
 import { buildAppointmentLocationText, formatSessionBadgeLabel } from '@/src/utils/templateReplacer';
+import { syncPackageUsage } from '@/src/lib/packages';
 
 interface Appointment {
   id: string;
@@ -25,6 +26,7 @@ interface Appointment {
   notes?: string;
   google_event_id?: string;
   package_id?: string | null;
+  service_id?: string | null;
   package_name?: string | null;
   session_category?: string | null;
   session_number?: number | null;
@@ -242,6 +244,7 @@ export default function AgendaManager() {
         notes: a.notes,
         google_event_id: a.google_event_id,
         package_id: a.package_id || null,
+        service_id: a.service_id || null,
         package_name: a.patient_packages?.services?.name || null,
         session_category: a.session_category || 'sessao_avulsa',
         session_number: a.session_number ?? null,
@@ -631,22 +634,12 @@ export default function AgendaManager() {
           .or('status.ilike.lead,status.is.null');
       } catch (_) {}
 
-      // Abater do pacote, se selecionado
+      // Abater do pacote, se selecionado (unificado via syncPackageUsage)
       if (newAppt.use_package_id) {
-        const pkg = patientPackages.find(p => p.id === newAppt.use_package_id);
-        if (pkg) {
-          if (pkg.patient_package_items && pkg.patient_package_items.length > 0) {
-            const matchedItem = pkg.patient_package_items.find((i: any) => i.service_id === newAppt.service_id);
-            if (matchedItem) {
-              await supabase.from('patient_package_items')
-                .update({ used_sessions: matchedItem.used_sessions + 1 })
-                .eq('id', matchedItem.id);
-            }
-          }
-          await supabase.from('patient_packages')
-            .update({ used_sessions: pkg.used_sessions + 1 })
-            .eq('id', pkg.id);
-        }
+        await syncPackageUsage(newAppt.use_package_id, {
+          delta: 1,
+          serviceId: newAppt.service_id || null
+        });
       }
 
       // 1. Busca dados de contato
@@ -906,6 +899,7 @@ export default function AgendaManager() {
             start_time: startTime,
             end_time: endTime,
             type: newAppt.type,
+            service_id: newAppt.service_id || null,
             package_id: newAppt.use_package_id || null,
             session_category: (newAppt as any).session_category || 'sessao_avulsa',
             session_number: startingSessionNum + idx,
@@ -925,14 +919,12 @@ export default function AgendaManager() {
           .or('status.ilike.lead,status.is.null');
       } catch (_) {}
 
-      // Update package
+      // Update package (unificado via syncPackageUsage)
       if (newAppt.use_package_id) {
-        const pkg = patientPackages.find(p => p.id === newAppt.use_package_id);
-        if (pkg) {
-          await supabase.from('patient_packages')
-            .update({ used_sessions: pkg.used_sessions + newAppt.batch_dates.length })
-            .eq('id', pkg.id);
-        }
+        await syncPackageUsage(newAppt.use_package_id, {
+          delta: newAppt.batch_dates.length,
+          serviceId: newAppt.service_id || null
+        });
       }
 
       const clinicAddress = await fetchClinicAddress();
@@ -1111,6 +1103,14 @@ export default function AgendaManager() {
 
       if (error) throw error;
 
+      // Estornar sessão do pacote vinculado, caso não estivesse cancelada
+      if (event.package_id && event.status !== 'cancelled') {
+        await syncPackageUsage(event.package_id, {
+          delta: -1,
+          serviceId: event.service_id || null
+        });
+      }
+
       // Busca contatos para enviar avisos
       const { data: patientData } = event.patient_id
         ? await supabase.from('patients').select('phone, name').eq('id', event.patient_id).maybeSingle()
@@ -1198,6 +1198,14 @@ export default function AgendaManager() {
         .eq('id', event.id);
 
       if (error) throw error;
+
+      // Estornar sessão do pacote vinculado ao excluir agendamento ativo
+      if (event.package_id && event.status !== 'cancelled') {
+        await syncPackageUsage(event.package_id, {
+          delta: -1,
+          serviceId: event.service_id || null
+        });
+      }
 
       setSelectedDateAppointments(prev => prev ? {
          ...prev,

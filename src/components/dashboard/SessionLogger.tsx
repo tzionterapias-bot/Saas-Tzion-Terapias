@@ -7,6 +7,7 @@ import { useAuth } from '@/src/contexts/AuthContext';
 import PatientProfileModal from '@/src/components/patient/PatientProfileModal';
 import ClinicalEvaluationModal from '@/src/components/patient/ClinicalEvaluationModal';
 import { DEFAULT_CLINICAL_EVALUATION_TEMPLATE } from '@/src/utils/clinicalEvaluation';
+import { syncPackageOnSessionCompletion } from '@/src/lib/packages';
 
 export default function SessionLogger() {
   const { user } = useAuth();
@@ -208,7 +209,10 @@ export default function SessionLogger() {
         type: a.type || 'Presencial',
         therapy: 'Terapia Integrativa',
         therapistId: a.therapist_id,
-        therapist: a.therapists?.name || therapistsMap.get(a.therapist_id) || 'Terapeuta'
+        therapist: a.therapists?.name || therapistsMap.get(a.therapist_id) || 'Terapeuta',
+        packageId: a.package_id || null,
+        serviceId: a.service_id || null,
+        sessionCategory: a.session_category || null
       }));
 
       setAppointments(formatted);
@@ -468,6 +472,15 @@ export default function SessionLogger() {
             notes: secretaryNote
         })
         .eq('id', selectedPatient.id);
+
+      // Dar baixa unificada no pacote vinculado (sem duplicar se já contabilizado)
+      await syncPackageOnSessionCompletion({
+        appointmentId: selectedPatient.id,
+        patientId: selectedPatient.patientId,
+        packageId: selectedPatient.packageId,
+        serviceId: selectedPatient.serviceId,
+        sessionCategory: selectedPatient.sessionCategory
+      });
 
       clearActiveSession();
       setNotes('');

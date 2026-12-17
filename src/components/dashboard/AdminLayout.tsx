@@ -535,7 +535,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
       {/* Sidebar */}
       <aside className={cn(
-        "fixed inset-y-0 left-0 z-50 w-72 bg-white border-r border-slate-200 transition-transform duration-300 lg:translate-x-0 lg:static lg:block",
+        "fixed inset-y-0 left-0 z-50 w-72 lg:w-64 xl:w-72 shrink-0 overflow-hidden bg-white border-r border-slate-200 transition-transform duration-300 lg:translate-x-0 lg:static lg:block",
         isMobileMenuOpen ? "translate-x-0" : "-translate-x-full"
       )}>
         <div className="flex flex-col h-full">
@@ -814,10 +814,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
         {/* Content Area */}
         <div className={cn(
-          "flex-1 min-h-0 min-w-0",
+          "flex-1 min-h-0 min-w-0 w-full max-w-full",
           ['/admin/editor-site', '/admin/atendimento'].includes(location.pathname)
             ? "overflow-hidden flex flex-col"
-            : "overflow-y-auto overflow-x-hidden p-4 lg:p-8 xl:p-12"
+            : "overflow-y-auto overflow-x-hidden p-4 md:p-6 lg:p-8 xl:p-10"
         )}>
           {(() => {
             // Rotas com versão mobile simplificada

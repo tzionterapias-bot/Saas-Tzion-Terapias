@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Settings, Shield, Bell, Database, Globe, User, Users, Palette, CreditCard, FileText, X, Save, Plus, Trash2, CheckCircle2, AlertCircle, Calendar, Clock, Check, DoorOpen, ChevronUp, ChevronDown, Loader2, Percent, Upload, ArrowRight, Brain } from 'lucide-react';
+import { Settings, Shield, Bell, Database, Globe, User, Users, Palette, CreditCard, FileText, X, Save, Plus, Trash2, CheckCircle2, AlertCircle, Calendar, Clock, Check, DoorOpen, ChevronUp, ChevronDown, Loader2, Percent, Upload, ArrowRight, Brain, Copy, RefreshCw, Bot } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { supabase } from '@/src/lib/supabase';
 import { useNavigate } from 'react-router-dom';
@@ -26,7 +26,7 @@ const configSections = [
   { id: 'servicos', title: 'Serviços & Preços', desc: 'Defina as terapias oferecidas e valores das sessões.', icon: CreditCard, items: ['Catálogo de Serviços'] },
   { id: 'clinico', title: 'Clínico & Anamnese', desc: 'Configure os modelos de perguntas e campos do prontuário.', icon: FileText, items: ['Modelos de Anamnese', 'Tipos de Evolução', 'Termos de Consentimento'] },
   { id: 'notificacoes', title: 'Notificações & Alertas', desc: 'Configure o envio de lembretes via WhatsApp/E-mail.', icon: Bell, items: ['Lembretes de Sessão', 'Pesquisa NPS (Satisfação)', 'Automação de Tickets'] },
-  { id: 'integracoes', title: 'API & Integrações', desc: 'Configure chaves e webhooks de automação.', icon: Database, items: ['API Asaas', 'Automação (n8n / Make)'] },
+  { id: 'integracoes', title: 'API & Integrações', desc: 'Configure chaves e webhooks de automação.', icon: Database, items: ['API Asaas', 'Automação (n8n / Make)', 'Conectar IA (MCP / Claude)'] },
 ];
 
 export default function ConfigPage() {
@@ -109,6 +109,8 @@ export default function ConfigPage() {
   const [ticketSettings, setTicketSettings] = useState({ autoCloseHours: 24, closeMessage: 'Seu atendimento foi encerrado devido à falta de interação nas últimas 24 horas. Caso precise de ajuda, envie uma nova mensagem!' });
 
   const [whiteLabel, setWhiteLabel] = useState({ primaryColor: '#4f46e5', secondaryColor: '#e0e7ff', logoUrl: '', portalName: 'Tzion Terapias' });
+  const [mcpConfig, setMcpConfig] = useState<{ enabled: boolean; token: string }>({ enabled: true, token: '' });
+  const [mcpCopied, setMcpCopied] = useState<'url' | 'token' | 'claude' | null>(null);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -218,6 +220,8 @@ export default function ConfigPage() {
         if (tkt && tkt.value) setTicketSettings(tkt.value);
         const wl = setts.find(s => s.key === 'white_label');
         if (wl && wl.value) setWhiteLabel(wl.value);
+        const mcpSett = setts.find(s => s.key === 'mcp_config');
+        if (mcpSett && mcpSett.value) setMcpConfig({ enabled: true, token: '', ...mcpSett.value });
         const evolTypes = setts.find(s => s.key === 'evolution_types');
         if (evolTypes && evolTypes.value) setEvolutionTypes(evolTypes.value);
         else setEvolutionTypes([
@@ -479,7 +483,8 @@ export default function ConfigPage() {
         { key: 'nps_settings', value: npsSettings },
         { key: 'contract_template', value: contractTemplate },
         { key: 'ticket_automation', value: ticketSettings },
-        { key: 'white_label', value: whiteLabel }
+        { key: 'white_label', value: whiteLabel },
+        { key: 'mcp_config', value: mcpConfig }
       ]);
     } catch(e) { alert('Erro ao salvar settings. Execute o script SQL no Supabase para criar a tabela.'); }
     setLoading(false);
@@ -825,6 +830,128 @@ export default function ConfigPage() {
                         </div>
                       </div>
                     )}
+                    {editingItem.item === 'Conectar IA (MCP / Claude)' && (() => {
+                      const baseOrigin = typeof window !== 'undefined' && window.location.origin && !window.location.origin.includes('localhost')
+                        ? window.location.origin
+                        : (clinicProfile.system_url || 'https://app.tzionterapias.com.br').replace(/\/+$/, '');
+                      const mcpUrl = `${baseOrigin}/api/mcp`;
+                      const claudeSnippet = JSON.stringify({
+                        mcpServers: {
+                          'tzion-terapias': {
+                            type: 'http',
+                            url: mcpUrl,
+                            headers: {
+                              Authorization: `Bearer ${mcpConfig.token || 'GERE_UM_TOKEN_ACIMA'}`
+                            }
+                          }
+                        }
+                      }, null, 2);
+
+                      const handleGenerateMcpToken = async () => {
+                        const rand = typeof crypto !== 'undefined' && crypto.randomUUID
+                          ? crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+                          : Math.random().toString(36).slice(2) + Date.now().toString(36);
+                        const nextCfg = { enabled: true, token: `tzion_mcp_${rand}` };
+                        setMcpConfig(nextCfg);
+                        await supabase.from('settings').upsert([{ key: 'mcp_config', value: nextCfg }]);
+                      };
+
+                      const handleCopyMcp = (which: 'url' | 'token' | 'claude', text: string) => {
+                        navigator.clipboard.writeText(text);
+                        setMcpCopied(which);
+                        setTimeout(() => setMcpCopied(null), 2000);
+                      };
+
+                      return (
+                        <div className="space-y-5">
+                          <div className="p-4 bg-indigo-50 border border-indigo-100 rounded-2xl text-xs sm:text-sm font-medium text-indigo-900 leading-relaxed flex items-start gap-3">
+                            <Bot className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
+                            <div>
+                              <p className="font-bold">Conexão Remota via MCP (Model Context Protocol)</p>
+                              <p className="text-indigo-700 mt-1">
+                                Permite que você ou terceiros autorizados conectem o <strong>Claude</strong> diretamente à clínica (WhatsApp Evolution, agenda, pacientes, contratos e filas) usando apenas a URL e o Token abaixo, sem baixar código.
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between p-4 bg-slate-50 border border-slate-200 rounded-2xl">
+                            <div>
+                              <p className="font-bold text-slate-900 text-sm">Acesso MCP Remoto</p>
+                              <p className="text-xs text-slate-500">Desative a qualquer momento para bloquear conexões externas.</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setMcpConfig(prev => ({ ...prev, enabled: !prev.enabled }))}
+                              className={cn(
+                                "px-4 py-2 rounded-xl text-xs font-bold transition-all",
+                                mcpConfig.enabled ? "bg-emerald-600 text-white" : "bg-slate-200 text-slate-600"
+                              )}
+                            >
+                              {mcpConfig.enabled ? 'Ativado' : 'Desativado'}
+                            </button>
+                          </div>
+
+                          <div className="space-y-2">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase ml-1">URL do Servidor MCP</label>
+                            <div className="flex gap-2">
+                              <input readOnly value={mcpUrl} className="flex-1 p-3.5 bg-slate-50 border border-slate-200 rounded-2xl font-mono text-xs text-slate-700 outline-none" />
+                              <button
+                                type="button"
+                                onClick={() => handleCopyMcp('url', mcpUrl)}
+                                className="px-4 py-3 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 shrink-0"
+                              >
+                                {mcpCopied === 'url' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                                {mcpCopied === 'url' ? 'Copiado' : 'Copiar'}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase ml-1">Token de Autenticação (Bearer)</label>
+                            <div className="flex flex-wrap gap-2">
+                              <input
+                                readOnly
+                                value={mcpConfig.token || 'Nenhum token gerado ainda'}
+                                className="flex-1 min-w-[200px] p-3.5 bg-slate-50 border border-slate-200 rounded-2xl font-mono text-xs text-slate-700 outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={handleGenerateMcpToken}
+                                className="px-4 py-3 bg-indigo-600 text-white rounded-2xl text-xs font-bold hover:bg-indigo-700 flex items-center gap-1.5 shrink-0"
+                              >
+                                <RefreshCw className="w-4 h-4" />
+                                {mcpConfig.token ? 'Renovar Token' : 'Gerar Token'}
+                              </button>
+                              {mcpConfig.token && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyMcp('token', mcpConfig.token)}
+                                  className="px-4 py-3 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 shrink-0"
+                                >
+                                  {mcpCopied === 'token' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                                  {mcpCopied === 'token' ? 'Copiado' : 'Copiar'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase ml-1">JSON Pronto para Conectar no Claude</label>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyMcp('claude', claudeSnippet)}
+                                className="text-xs font-bold text-indigo-600 hover:text-indigo-700 flex items-center gap-1"
+                              >
+                                {mcpCopied === 'claude' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                                {mcpCopied === 'claude' ? 'JSON Copiado!' : 'Copiar JSON'}
+                              </button>
+                            </div>
+                            <pre className="p-4 bg-slate-900 text-slate-100 rounded-2xl text-[11px] font-mono overflow-x-auto leading-relaxed">{claudeSnippet}</pre>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 

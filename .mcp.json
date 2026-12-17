@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "tzion-terapias": {
+      "command": "node",
+      "args": ["mcp-tzion/index.mjs"],
+      "env": {
+        "SUPABASE_URL": "${SUPABASE_URL}",
+        "SUPABASE_SERVICE_ROLE_KEY": "${SUPABASE_SERVICE_ROLE_KEY}",
+        "EVOLUTION_API_URL": "${EVOLUTION_API_URL}",
+        "EVOLUTION_API_KEY": "${EVOLUTION_API_KEY}",
+        "EVOLUTION_INSTANCE_NAME": "tzion"
+      }
+    }
+  }
+}
