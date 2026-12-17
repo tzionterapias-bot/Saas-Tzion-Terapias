@@ -4,9 +4,9 @@ import { fileURLToPath } from "url";
 import fs from "fs";
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
-import { formatReminderTemplate, buildAppointmentLocationText } from "./src/utils/templateReplacer.ts";
-import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE } from "./src/lib/contract.ts";
-import { DEFAULT_ANAMNESIS_FIELDS, extractPart1Responses, pickPatientAnamnesisTemplate } from "./src/utils/anamnesisDefaults.ts";
+import { formatReminderTemplate, buildAppointmentLocationText } from "./src/utils/templateReplacer.js";
+import { fillContractTemplate, DEFAULT_CONTRACT_TEMPLATE } from "./src/lib/contract.js";
+import { DEFAULT_ANAMNESIS_FIELDS, extractPart1Responses, pickPatientAnamnesisTemplate } from "./src/utils/anamnesisDefaults.js";
 
 dotenv.config();
 
