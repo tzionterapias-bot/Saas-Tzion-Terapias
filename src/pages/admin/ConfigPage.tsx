@@ -867,9 +867,9 @@ export default function ConfigPage() {
                           <div className="p-4 bg-indigo-50 border border-indigo-100 rounded-2xl text-xs sm:text-sm font-medium text-indigo-900 leading-relaxed flex items-start gap-3">
                             <Bot className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
                             <div>
-                              <p className="font-bold">Conexão Remota via MCP (Model Context Protocol)</p>
+                              <p className="font-bold">Conexão Remota via MCP (OAuth 2.1 + Bearer)</p>
                               <p className="text-indigo-700 mt-1">
-                                Permite que você ou terceiros autorizados conectem o <strong>Claude</strong> diretamente à clínica (WhatsApp Evolution, agenda, pacientes, contratos e filas) usando apenas a URL e o Token abaixo, sem baixar código.
+                                No <strong>Conector Personalizado do Claude</strong>, basta informar a <strong>URL do Servidor MCP</strong> abaixo — ele abrirá automaticamente a tela de login Admin (OAuth 2.1 + PKCE). Para clientes via API/CLI, use o Token Bearer abaixo.
                               </p>
                             </div>
                           </div>

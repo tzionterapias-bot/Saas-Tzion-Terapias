@@ -10,6 +10,7 @@ import NpsFeedbackPage from '@/src/pages/public/NpsFeedbackPage';
 import TicketNpsPage from '@/src/pages/public/TicketNpsPage';
 import PublicContractPage from '@/src/pages/public/PublicContractPage';
 import PublicAnamnesisPage from '@/src/pages/public/PublicAnamnesisPage';
+import OAuthAuthorizePage from '@/src/pages/public/OAuthAuthorizePage';
 import LoginPage from '@/src/pages/auth/LoginPage';
 import RegisterPage from '@/src/pages/auth/RegisterPage';
 import ResetPasswordPage from '@/src/pages/auth/ResetPasswordPage';
@@ -82,6 +83,9 @@ export default function App() {
           
           {/* Anamnese (Pública) */}
           <Route path="/anamnese/:token" element={<PublicAnamnesisPage />} />
+
+          {/* OAuth 2.1 Conector MCP (Claude) */}
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
           
           {/* Booking Interface -> Redireciona diretamente para o WhatsApp */}
           <Route path="/agenda" element={

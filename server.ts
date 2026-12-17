@@ -2,6 +2,7 @@ import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import fs from "fs";
+import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import { formatReminderTemplate, buildAppointmentLocationText } from "./src/utils/templateReplacer.js";
@@ -1460,6 +1461,43 @@ async function startServer() {
     }
   ];
 
+  function getRequestOrigin(req: any): string {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'app.tzionterapias.com.br').split(',')[0].trim();
+    return `${proto}://${host}`;
+  }
+
+  function getMcpOAuthSecret(): string {
+    return (
+      process.env.MCP_OAUTH_SECRET ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      'tzion-mcp-oauth-fallback-secret-2026'
+    );
+  }
+
+  function signMcpJwt(payload: Record<string, any>): string {
+    const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', getMcpOAuthSecret()).update(data).digest('base64url');
+    return `${data}.${sig}`;
+  }
+
+  function verifyMcpJwt(token: string): Record<string, any> | null {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [data, sig] = parts;
+    const expected = crypto.createHmac('sha256', getMcpOAuthSecret()).update(data).digest('base64url');
+    if (sig.length !== expected.length) return null;
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf-8'));
+      if (parsed.exp && Date.now() > parsed.exp) return null;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function verifyMcpToken(req: any): Promise<boolean> {
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -1471,17 +1509,31 @@ async function startServer() {
       return true;
     }
 
+    let cfg: any = null;
     try {
       const { data } = await supabase
         .from('settings')
         .select('value')
         .eq('key', 'mcp_config')
         .maybeSingle();
-      const cfg = data?.value;
-      if (cfg && cfg.enabled !== false && cfg.token && cfg.token === provided) {
-        return true;
-      }
+      cfg = data?.value;
     } catch (_) {}
+
+    if (cfg && cfg.enabled === false) {
+      return false;
+    }
+
+    // 1. Token OAuth assinado (emitido pelo fluxo OAuth 2.1 + PKCE para o Claude)
+    const oauthPayload = verifyMcpJwt(provided);
+    if (oauthPayload && oauthPayload.typ === 'mcp_access') {
+      return true;
+    }
+
+    // 2. Token estático configurado no painel
+    if (cfg && cfg.token && cfg.token === provided) {
+      return true;
+    }
+
     return false;
   }
 
@@ -1613,34 +1665,222 @@ async function startServer() {
     }
   }
 
-  app.options("/api/mcp", (_req, res) => {
+  // --- OAUTH 2.1 / PKCE / DCR PARA CONECTOR PERSONALIZADO DO CLAUDE ---
+  app.get(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/api/mcp"], (req, res) => {
+    const origin = getRequestOrigin(req);
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token');
+    res.json({
+      resource: `${origin}/api/mcp`,
+      authorization_servers: [origin],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp:tools']
+    });
+  });
+
+  app.get("/.well-known/oauth-authorization-server", (req, res) => {
+    const origin = getRequestOrigin(req);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.json({
+      issuer: origin,
+      authorization_endpoint: `${origin}/oauth/authorize`,
+      token_endpoint: `${origin}/api/oauth/token`,
+      registration_endpoint: `${origin}/api/oauth/register`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      scopes_supported: ['mcp:tools']
+    });
+  });
+
+  app.options(["/api/oauth/register", "/api/oauth/token", "/api/oauth/authorize"], (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.status(204).end();
   });
 
-  app.get("/api/mcp", (_req, res) => {
+  app.post("/api/oauth/register", (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
+    const body = req.body || {};
+    const clientId = `tzion_client_${crypto.randomBytes(12).toString('hex')}`;
+    res.status(201).json({
+      client_id: clientId,
+      client_name: body.client_name || 'Claude Connector',
+      redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+      grant_types: body.grant_types || ['authorization_code', 'refresh_token'],
+      response_types: body.response_types || ['code'],
+      token_endpoint_auth_method: 'none'
+    });
+  });
+
+  app.post("/api/oauth/authorize", async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+      const authHeader = String(req.headers.authorization || '');
+      const jwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!jwt) {
+        return res.status(401).json({ error: 'Sessão de administrador não informada.' });
+      }
+
+      const { data: userRes, error: userErr } = await supabase.auth.getUser(jwt);
+      if (userErr || !userRes?.user) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+      }
+
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('role, status, name')
+        .eq('id', userRes.user.id)
+        .maybeSingle();
+
+      if (!profile || profile.role !== 'admin' || profile.status === 'inactive') {
+        return res.status(403).json({ error: 'Apenas administradores ativos podem autorizar a conexão MCP.' });
+      }
+
+      const { client_id, redirect_uri, state, code_challenge, code_challenge_method, scope } = req.body || {};
+      if (!redirect_uri) {
+        return res.status(400).json({ error: 'redirect_uri é obrigatório.' });
+      }
+
+      const code = signMcpJwt({
+        typ: 'mcp_code',
+        client_id: client_id || '',
+        redirect_uri,
+        code_challenge: code_challenge || '',
+        code_challenge_method: code_challenge_method || 'S256',
+        scope: scope || 'mcp:tools',
+        sub: userRes.user.id,
+        email: userRes.user.email || '',
+        exp: Date.now() + 5 * 60 * 1000
+      });
+
+      const target = new URL(redirect_uri);
+      target.searchParams.set('code', code);
+      if (state) target.searchParams.set('state', String(state));
+
+      return res.json({ redirectTo: target.toString() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Erro ao autorizar OAuth.' });
+    }
+  });
+
+  app.post("/api/oauth/token", (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const body = req.body || {};
+    const grantType = String(body.grant_type || '');
+
+    if (grantType === 'authorization_code') {
+      const codePayload = verifyMcpJwt(String(body.code || ''));
+      if (!codePayload || codePayload.typ !== 'mcp_code') {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'Authorization code inválido ou expirado.' });
+      }
+
+      if (codePayload.redirect_uri && body.redirect_uri && codePayload.redirect_uri !== body.redirect_uri) {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'redirect_uri não confere.' });
+      }
+
+      if (codePayload.code_challenge) {
+        const verifier = String(body.code_verifier || '');
+        if (!verifier) {
+          return res.status(400).json({ error: 'invalid_grant', error_description: 'code_verifier ausente.' });
+        }
+        const computed = crypto.createHash('sha256').update(verifier).digest('base64url');
+        if (computed !== codePayload.code_challenge) {
+          return res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE code_verifier inválido.' });
+        }
+      }
+
+      const accessToken = signMcpJwt({
+        typ: 'mcp_access',
+        sub: codePayload.sub,
+        email: codePayload.email,
+        scope: codePayload.scope || 'mcp:tools',
+        exp: Date.now() + 24 * 60 * 60 * 1000
+      });
+      const refreshToken = signMcpJwt({
+        typ: 'mcp_refresh',
+        sub: codePayload.sub,
+        email: codePayload.email,
+        scope: codePayload.scope || 'mcp:tools',
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000
+      });
+
+      return res.json({
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_in: 86400,
+        refresh_token: refreshToken,
+        scope: codePayload.scope || 'mcp:tools'
+      });
+    }
+
+    if (grantType === 'refresh_token') {
+      const refPayload = verifyMcpJwt(String(body.refresh_token || ''));
+      if (!refPayload || refPayload.typ !== 'mcp_refresh') {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token inválido ou expirado.' });
+      }
+
+      const accessToken = signMcpJwt({
+        typ: 'mcp_access',
+        sub: refPayload.sub,
+        email: refPayload.email,
+        scope: refPayload.scope || 'mcp:tools',
+        exp: Date.now() + 24 * 60 * 60 * 1000
+      });
+
+      return res.json({
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_in: 86400,
+        refresh_token: body.refresh_token,
+        scope: refPayload.scope || 'mcp:tools'
+      });
+    }
+
+    return res.status(400).json({ error: 'unsupported_grant_type' });
+  });
+
+  app.options("/api/mcp", (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token, mcp-protocol-version');
+    res.status(204).end();
+  });
+
+  app.get("/api/mcp", async (req, res) => {
+    const origin = getRequestOrigin(req);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const authorized = await verifyMcpToken(req);
+    if (!authorized) {
+      res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`);
+      return res.status(401).json({
+        error: 'unauthorized',
+        message: 'OAuth 2.1 ou Bearer token obrigatório.',
+        resource_metadata: `${origin}/.well-known/oauth-protected-resource`
+      });
+    }
     res.json({
       name: 'tzion-terapias-remote',
       version: '1.0.0',
       protocol: 'mcp-jsonrpc-2.0',
       status: 'ready',
-      auth: 'Bearer token required on POST /api/mcp'
+      auth: 'OAuth 2.1 + PKCE / Bearer token'
     });
   });
 
   app.post("/api/mcp", async (req, res) => {
+    const origin = getRequestOrigin(req);
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-mcp-token, mcp-protocol-version');
 
     const authorized = await verifyMcpToken(req);
     if (!authorized) {
+      res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`);
       return res.status(401).json({
         jsonrpc: '2.0',
         id: req.body?.id ?? null,
-        error: { code: -32001, message: 'Unauthorized: Token MCP inválido ou ausente.' }
+        error: { code: -32001, message: 'Unauthorized: Autenticação OAuth ou Token MCP necessário.' }
       });
     }
 
